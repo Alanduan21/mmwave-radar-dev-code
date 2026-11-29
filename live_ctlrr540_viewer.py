@@ -26,6 +26,8 @@ ENVELOPE = struct.Struct('<HIHH')
 POINT_PREFIX = struct.Struct('<BBbbHH7f')  # first 36 bytes of 72-byte record
 RAW_HEADER_MIN = 28
 RAW_TAIL_MIN = 11
+DEFAULT_3D_ELEVATION = 30
+DEFAULT_3D_AZIMUTH = -60
 CSV_COLUMNS = [
     'host_time_ns', 'source_ip', 'frame_id', 'radar_frame_id', 'frame_valid',
     'x', 'y', 'z', 'range_m', 'azimuth_deg', 'elevation_deg', 'velocity_mps',
@@ -211,7 +213,7 @@ def main():
     p.add_argument('--max-range', type=float, default=50.0)
     p.add_argument('--history-ms', type=int, default=250)
     p.add_argument('--csv', type=Path, default=None,
-                   help='CSV output path (default: a timestamped raw_points_live_*.csv)')
+                   help='CSV output path (default: raw points/raw_points_live_<timestamp>.csv)')
     p.add_argument('--show-incomplete', action='store_true')
     p.add_argument('--allow-tail-mismatch', action=argparse.BooleanOptionalAction, default=True,
                    help='PROVISIONAL: display frames with matching counts but mismatched tail ID')
@@ -220,7 +222,8 @@ def main():
     p.add_argument('--height-limit', type=float, default=5.0)
     args = p.parse_args()
     if args.csv is None:
-        args.csv = Path(f'raw_points_live_{time.strftime("%Y%m%d_%H%M%S")}.csv')
+        args.csv = (Path(__file__).resolve().parent / 'raw points' /
+                    f'raw_points_live_{time.strftime("%Y%m%d_%H%M%S")}.csv')
     q = queue.Queue(maxsize=16)
     stop = threading.Event()
     recording = threading.Event()
@@ -229,23 +232,24 @@ def main():
     worker.start()
     history = deque()
 
-    fig = plt.figure(figsize=(14, 9))
+    fig = plt.figure(figsize=(17, 10))
     fig.patch.set_facecolor('#171717')
-    grid = fig.add_gridspec(2, 2)
-    ax_3d = fig.add_subplot(grid[0, 0], projection='3d')
+    grid = fig.add_gridspec(3, 2, width_ratios=(2.4, 1))
+    ax_3d = fig.add_subplot(grid[:, 0], projection='3d')
     ax_xy = fig.add_subplot(grid[0, 1])
-    ax_yz = fig.add_subplot(grid[1, 0])
-    ax_xz = fig.add_subplot(grid[1, 1])
-    fig.subplots_adjust(left=0.06, right=0.97, top=0.91, bottom=0.11, wspace=0.28, hspace=0.34)
+    ax_yz = fig.add_subplot(grid[1, 1])
+    ax_xz = fig.add_subplot(grid[2, 1])
+    fig.subplots_adjust(left=0.05, right=0.97, top=0.92, bottom=0.1, wspace=0.28, hspace=0.38)
     sc_xy = ax_xy.scatter([], [], s=12, c=[], cmap='viridis', vmin=-args.height_limit, vmax=args.height_limit)
     sc_yz = ax_yz.scatter([], [], s=12, color='#3167A0')
     sc_xz = ax_xz.scatter([], [], s=12, color='#3167A0')
     sc_3d = None
-    ax_3d.set(title='3D point cloud - drag to rotate', xlabel='X lateral (m)',
+    ax_3d.set(title='3D point cloud', xlabel='X lateral (m)',
               ylabel='Y forward (m)', zlabel='Z vertical (m)',
               xlim=(-args.lateral_limit, args.lateral_limit),
               ylim=(0, args.forward_limit), zlim=(-args.height_limit, args.height_limit))
     ax_3d.set_box_aspect((2 * args.lateral_limit, args.forward_limit, 2 * args.height_limit))
+    ax_3d.view_init(elev=DEFAULT_3D_ELEVATION, azim=DEFAULT_3D_AZIMUTH)
     ax_xy.set(title='XY - top', xlabel='X lateral (m)', ylabel='Y forward (m)',
               xlim=(-args.lateral_limit, args.lateral_limit), ylim=(0, args.forward_limit))
     ax_yz.set(title='YZ - side', xlabel='Y forward (m)', ylabel='Z vertical (m)',
@@ -264,34 +268,117 @@ def main():
     ax_xy.scatter([0], [0], marker='^', s=65, c='black', zorder=5)
     ax_3d.scatter([0], [0], [0], marker='^', s=65, c='black')
     status = fig.suptitle(f'CTLRR-540 raw | waiting for frames | CSV: {args.csv}', color='#eeeeee')
-    record_button_ax = fig.add_axes([0.42, 0.025, 0.2, 0.05])
-    record_button = Button(record_button_ax, 'Start CSV recording', color='#303030', hovercolor='#505050')
+    reset_button_ax = fig.add_axes([0.12, 0.025, 0.16, 0.045])
+    reset_button = Button(reset_button_ax, 'Reset 3D view',
+                          color='#303030', hovercolor='#505050')
+    save_button_ax = fig.add_axes([0.32, 0.025, 0.21, 0.045])
+    save_button = Button(save_button_ax, 'Save diagram...',
+                         color='#303030', hovercolor='#505050')
+    record_button_ax = fig.add_axes([0.58, 0.025, 0.27, 0.045])
+    record_button = Button(record_button_ax, 'Start CSV + diagram recording',
+                           color='#303030', hovercolor='#505050')
     recording_label = 'not recording'
+    save_status = ''
+    diagram_directory = args.csv.parent / f'{args.csv.stem}_diagrams'
+    diagram_recording = False
+    diagram_count = 0
+    last_diagram_time = 0.0
 
     def toggle_recording(_):
         if recording.is_set():
             recording.clear()
-            record_button.label.set_text('Start CSV recording')
+            record_button.label.set_text('Start CSV + diagram recording')
         else:
             recording.set()
-            record_button.label.set_text('Starting CSV recording...')
+            record_button.label.set_text('Starting recording...')
+
+    def reset_3d_view(_):
+        ax_3d.set_xlim(-args.lateral_limit, args.lateral_limit)
+        ax_3d.set_ylim(0, args.forward_limit)
+        ax_3d.set_zlim(-args.height_limit, args.height_limit)
+        ax_3d.set_box_aspect((2 * args.lateral_limit, args.forward_limit, 2 * args.height_limit))
+        ax_3d.view_init(elev=DEFAULT_3D_ELEVATION, azim=DEFAULT_3D_AZIMUTH)
+        fig.canvas.draw_idle()
+
+    def save_diagram(_):
+        nonlocal save_status
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except ImportError as exc:
+            save_status = f'Diagram save error: {exc}'
+            print(save_status, flush=True)
+            return
+
+        root = None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            initial_directory = args.csv.parent
+            if not initial_directory.is_dir():
+                initial_directory = Path(__file__).resolve().parent
+            output = filedialog.asksaveasfilename(
+                parent=root,
+                title='Save point cloud diagram',
+                initialdir=str(initial_directory),
+                initialfile=f'point_cloud_{time.strftime("%Y%m%d_%H%M%S")}.png',
+                defaultextension='.png',
+                filetypes=(('PNG image', '*.png'),),
+                confirmoverwrite=True,
+            )
+        except tk.TclError as exc:
+            save_status = f'Diagram save error: {exc}'
+            print(save_status, flush=True)
+            return
+        finally:
+            if root is not None:
+                root.destroy()
+
+        if not output:
+            return
+        save_path = Path(output)
+        if save_path.suffix.lower() != '.png':
+            save_path = save_path.with_suffix('.png')
+        try:
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(save_path, format='png', dpi=100, facecolor=fig.get_facecolor())
+            save_status = f'Diagram saved: {save_path}'
+            print(save_status, flush=True)
+        except OSError as exc:
+            save_status = f'Diagram save error: {exc}'
+            print(save_status, flush=True)
 
     def update(_):
-        nonlocal sc_3d, recording_label
+        nonlocal sc_3d, recording_label, diagram_recording, save_status
+        nonlocal diagram_count, last_diagram_time
         while True:
             try:
                 state, message = status_queue.get_nowait()
             except queue.Empty:
                 break
             if state == 'recording':
-                recording_label = f'recording to {message}'
-                record_button.label.set_text('Stop CSV recording')
+                try:
+                    diagram_directory.mkdir(parents=True, exist_ok=True)
+                    diagram_recording = True
+                    recording_label = f'recording to {message}; PNG diagrams: {diagram_directory}'
+                    record_button.label.set_text('Stop recording')
+                    print(f'[DIAGRAM] saving one PNG/second to {diagram_directory}', flush=True)
+                except OSError as exc:
+                    recording.clear()
+                    diagram_recording = False
+                    recording_label = f'Diagram error: {exc}'
+                    record_button.label.set_text('Start CSV + diagram recording')
+                    print(f'[DIAGRAM ERROR] {exc}', flush=True)
             elif state == 'stopped':
-                recording_label = 'not recording'
-                record_button.label.set_text('Start CSV recording')
+                diagram_recording = False
+                if not recording_label.startswith('Diagram error:'):
+                    recording_label = 'not recording'
+                record_button.label.set_text('Start CSV + diagram recording')
             else:
                 recording_label = f'CSV error: {message}'
-                record_button.label.set_text('Start CSV recording')
+                diagram_recording = False
+                record_button.label.set_text('Start CSV + diagram recording')
         while True:
             try:
                 history.append(q.get_nowait())
@@ -326,6 +413,21 @@ def main():
                             f'{args.history_ms} ms accumulation | valid={latest[4]} | {recording_label}')
         else:
             status.set_text(f'CTLRR-540 raw | waiting for frames | {recording_label}')
+        if save_status:
+            status.set_text(f'{status.get_text()} | {save_status}')
+        if diagram_recording and history and time.monotonic() - last_diagram_time >= 1.0:
+            diagram_path = diagram_directory / f'point_cloud_{diagram_count:06d}.png'
+            try:
+                fig.savefig(diagram_path, dpi=100, facecolor=fig.get_facecolor())
+                diagram_count += 1
+                last_diagram_time = time.monotonic()
+            except OSError as exc:
+                recording.clear()
+                diagram_recording = False
+                recording_label = f'Diagram error: {exc}'
+                record_button.label.set_text('Start CSV + diagram recording')
+                status.set_text(f'CTLRR-540 raw | {recording_label}')
+                print(f'[DIAGRAM ERROR] {exc}', flush=True)
         artists = [sc_xy, sc_yz, sc_xz, status]
         if sc_3d is not None:
             artists.append(sc_3d)
@@ -335,6 +437,8 @@ def main():
         stop.set()
 
     fig.canvas.mpl_connect('close_event', on_close)
+    reset_button.on_clicked(reset_3d_view)
+    save_button.on_clicked(save_diagram)
     record_button.on_clicked(toggle_recording)
     animation = FuncAnimation(fig, update, interval=50, blit=False, cache_frame_data=False)
     try:
