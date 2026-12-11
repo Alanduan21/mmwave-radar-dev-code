@@ -6,6 +6,7 @@ counts but mismatched tail IDs are displayed as PROVISIONAL, never as valid.
 No vendor tracking or DBSCAN is performed.
 """
 import argparse
+from array import array
 import csv
 import math
 import queue
@@ -13,7 +14,7 @@ import socket
 import struct
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -65,13 +66,16 @@ def decode_points(payload, stride, max_range):
     return points, rejected
 
 
-def load_replay_csv(path):
-    with path.open('r', newline='', encoding='utf-8-sig') as csv_file:
-        reader = csv.DictReader(csv_file)
-        if not reader.fieldnames:
+def index_replay_csv(path, stop, cancel):
+    with path.open('rb') as csv_file:
+        header_line = csv_file.readline()
+        if not header_line:
             raise ValueError('CSV is empty or has no header row.')
-        reader.fieldnames = [name.strip().lower() for name in reader.fieldnames]
-        columns = reader.fieldnames
+        try:
+            columns = [name.strip().lower() for name in
+                       next(csv.reader([header_line.decode('utf-8-sig')]))]
+        except (UnicodeError, csv.Error, StopIteration) as exc:
+            raise ValueError(f'Could not read CSV header: {exc}') from exc
 
         def find_column(names):
             return next((name for name in names if name in columns), None)
@@ -83,52 +87,143 @@ def load_replay_csv(path):
         )]
         if any(column is None for column in coord_cols):
             raise ValueError('CSV must contain X, Y, and Z coordinate columns.')
+        coord_indices = tuple(columns.index(column) for column in coord_cols)
         frame_col = find_column(('frame_id', 'frameid', 'capture_frame', 'captureframe', 'frame'))
         timestamp_col = find_column(('host_time_ns',))
         source_col = find_column(('source_ip',))
         valid_col = find_column(('frame_valid',))
-        metadata_cols = [
-            find_column(('range_m',)),
-            find_column(('azimuth_deg',)),
-            find_column(('elevation_deg',)),
-            find_column(('velocity_mps', 'speed')),
-            find_column(('snr',)),
-            find_column(('rcs',)),
-            find_column(('using',)),
-        ]
-        frames = OrderedDict()
+        frame_index = columns.index(frame_col) if frame_col else None
+        timestamp_index = columns.index(timestamp_col) if timestamp_col else None
+        source_index = columns.index(source_col) if source_col else None
+        valid_index = columns.index(valid_col) if valid_col else None
+
+        frames = []
+        current_frame_id = None
         last_timestamp_ns = 0
-        for row_number, row in enumerate(reader, start=2):
+        row_number = 1
+        while True:
+            if stop.is_set() or cancel.is_set():
+                return None, None
+            row_offset = csv_file.tell()
+            raw_line = csv_file.readline()
+            if not raw_line:
+                break
+            row_number += 1
             try:
-                coordinates = [float(row[column]) for column in coord_cols]
-                metadata = [
-                    float(row[column]) if column is not None and row[column] else 0.0
-                    for column in metadata_cols
-                ]
-                if not all(math.isfinite(value) for value in coordinates + metadata):
-                    raise ValueError('coordinates or point metadata are not finite')
-                frame_id = (row[frame_col].strip() if frame_col and row[frame_col] else '1')
-                if timestamp_col and row[timestamp_col]:
-                    timestamp_ns = int(row[timestamp_col])
+                row = next(csv.reader([raw_line.decode('utf-8')]))
+                if not row or all(not value.strip() for value in row):
+                    continue
+                required_index = max(
+                    coord_indices + tuple(index for index in
+                                          (frame_index, timestamp_index, source_index, valid_index)
+                                          if index is not None)
+                )
+                if len(row) <= required_index:
+                    raise ValueError('row has fewer fields than the CSV header')
+                frame_id = row[frame_index].strip() if frame_index is not None else '1'
+                if not frame_id:
+                    frame_id = '1'
+                if timestamp_index is not None and row[timestamp_index]:
+                    timestamp_ns = int(row[timestamp_index])
                 else:
                     timestamp_ns = len(frames) * 50_000_000
-                valid_text = row[valid_col].strip().lower() if valid_col and row[valid_col] else '1'
+                valid_text = (row[valid_index].strip().lower()
+                              if valid_index is not None and row[valid_index] else '1')
                 if valid_text not in ('1', 'true', 'yes', 'valid', '0', 'false', 'no', 'invalid'):
                     raise ValueError(f'unrecognized frame_valid value {valid_text!r}')
-                valid = valid_text in ('1', 'true', 'yes', 'valid')
-            except (KeyError, TypeError, ValueError) as exc:
+            except (UnicodeError, csv.Error, IndexError, ValueError) as exc:
                 raise ValueError(f'invalid CSV data on row {row_number}: {exc}') from exc
 
-            if frame_id not in frames:
+            if current_frame_id != frame_id:
+                if frames:
+                    frames[-1][5] = row_offset
                 timestamp_ns = max(timestamp_ns, last_timestamp_ns)
                 last_timestamp_ns = timestamp_ns
-                source = row[source_col].strip() if source_col and row[source_col] else 'CSV replay'
-                frames[frame_id] = [timestamp_ns, source, frame_id, valid, []]
-            frames[frame_id][4].append((*coordinates, *metadata[:6], int(metadata[6])))
+                source = (row[source_index].strip()
+                          if source_index is not None and row[source_index] else 'CSV replay')
+                valid = valid_text in ('1', 'true', 'yes', 'valid')
+                frames.append([timestamp_ns, source, frame_id, valid, row_offset, None])
+                current_frame_id = frame_id
 
+        if frames:
+            frames[-1][5] = csv_file.tell()
     if not frames:
         raise ValueError('CSV contains no point rows.')
-    return [tuple(frame[:4]) + (frame[4],) for frame in frames.values()]
+    return frames, coord_indices
+
+
+def read_replay_frame(csv_file, frame, coord_indices, stop, cancel):
+    csv_file.seek(frame[4])
+    points = array('d')
+    row_number = 0
+    while csv_file.tell() < frame[5]:
+        if stop.is_set() or cancel.is_set():
+            return None
+        raw_line = csv_file.readline()
+        if not raw_line:
+            break
+        row_number += 1
+        try:
+            row = next(csv.reader([raw_line.decode('utf-8')]))
+            if not row or all(not value.strip() for value in row):
+                continue
+            coordinates = [float(row[index]) for index in coord_indices]
+            if not all(math.isfinite(value) for value in coordinates):
+                raise ValueError('coordinates are not finite')
+        except (UnicodeError, csv.Error, IndexError, ValueError) as exc:
+            raise ValueError(f'invalid point data in frame {frame[2]!r}, row {row_number}: {exc}') from exc
+        points.extend(coordinates)
+    if not points:
+        raise ValueError(f'frame {frame[2]!r} contains no point rows.')
+    return np.frombuffer(points, dtype=np.float64).reshape((-1, 3))
+
+
+def replay_reader(path, events, commands, stop, cancel):
+    def publish(event):
+        while not stop.is_set() and not cancel.is_set():
+            try:
+                events.put(event, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    try:
+        frames, coord_indices = index_replay_csv(path, stop, cancel)
+        if frames is None or stop.is_set() or cancel.is_set() or not publish(('ready', frames)):
+            return
+        generation = 0
+        next_index = 0
+        with path.open('rb') as csv_file:
+            while not stop.is_set() and not cancel.is_set():
+                while True:
+                    try:
+                        generation, next_index = commands.get_nowait()
+                    except queue.Empty:
+                        break
+                if next_index >= len(frames):
+                    stop.wait(0.05)
+                    continue
+                frame_index = next_index
+                frame_meta = frames[frame_index]
+                points = read_replay_frame(csv_file, frame_meta, coord_indices, stop, cancel)
+                if points is None:
+                    return
+                frame = (frame_meta[0], frame_meta[1], frame_meta[2], frame_meta[3], points)
+                while not stop.is_set() and not cancel.is_set():
+                    try:
+                        generation, next_index = commands.get_nowait()
+                    except queue.Empty:
+                        pass
+                    else:
+                        break
+                    if publish(('frame', generation, frame_index, frame)):
+                        next_index = frame_index + 1
+                        break
+                else:
+                    return
+    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+        publish(('error', str(exc)))
 
 
 def receiver(args, out_queue, stop, recording, status_queue):
@@ -292,33 +387,48 @@ def main():
     p.add_argument('--height-limit', type=float, default=5.0)
     args = p.parse_args()
     if args.csv is None:
-        if args.replay is not None:
-            args.csv = args.replay
-        else:
-            args.csv = (Path(__file__).resolve().parent / 'raw points' /
-                        f'raw_points_live_{time.strftime("%Y%m%d_%H%M%S")}.csv')
+        args.csv = (Path(__file__).resolve().parent / 'raw points' /
+                    f'raw_points_live_{time.strftime("%Y%m%d_%H%M%S")}.csv')
     q = queue.Queue(maxsize=16)
     stop = threading.Event()
+    receiver_stop = threading.Event()
     recording = threading.Event()
     status_queue = queue.Queue()
-    if args.replay is not None:
-        try:
-            replay_frames = load_replay_csv(args.replay)
-        except (OSError, UnicodeError, csv.Error, ValueError) as exc:
-            p.error(f'Could not load replay CSV: {exc}')
-        worker = None
-    else:
-        replay_frames = []
-        worker = threading.Thread(target=receiver, args=(args, q, stop, recording, status_queue), daemon=True)
-        worker.start()
+    replaying = args.replay is not None
+    replay_path = args.replay
+    replay_frames = []
+    replay_events = queue.Queue(maxsize=4)
+    replay_commands = queue.Queue(maxsize=1)
+    replay_cancel = threading.Event()
+    replay_worker = None
+    worker = None
+
+    def start_live_receiver():
+        nonlocal worker, receiver_stop
+        if worker is None or not worker.is_alive():
+            receiver_stop = threading.Event()
+            worker = threading.Thread(
+                target=receiver,
+                args=(args, q, receiver_stop, recording, status_queue),
+                daemon=True,
+            )
+            worker.start()
+
+    if not replaying:
+        start_live_receiver()
     history = deque()
+    replay_pending = None
+    replay_ready = False
+    replay_loading = replaying
+    replay_error = ''
+    replay_generation = 0
     replay_index = 0
     replay_last_index = -1
     replay_speed = 1.0
     replay_playing = args.replay is not None
     replay_elapsed = 0.0
     replay_started = time.monotonic()
-    replay_base_ns = replay_frames[0][0] if replay_frames else 0
+    replay_base_ns = 0
 
     fig = plt.figure(figsize=(17, 10))
     fig.patch.set_facecolor('#171717')
@@ -356,24 +466,27 @@ def main():
     ax_3d.zaxis.set_tick_params(colors='#dddddd')
     ax_xy.scatter([0], [0], marker='^', s=65, c='black', zorder=5)
     ax_3d.scatter([0], [0], [0], marker='^', s=65, c='black')
-    if args.replay is not None:
-        initial_status = (f'CSV replay | {args.replay.name} | '
+    if replaying:
+        initial_status = (f'CSV replay | {replay_path.name} | '
                           'Space: pause/resume | Left/Right: step | +/-: speed')
     else:
         initial_status = f'CTLRR-540 raw | waiting for frames | CSV: {args.csv}'
     status = fig.suptitle(initial_status, color='#eeeeee')
-    reset_button_ax = fig.add_axes([0.12, 0.025, 0.16, 0.045])
+    reset_button_ax = fig.add_axes([0.03, 0.025, 0.17, 0.045])
     reset_button = Button(reset_button_ax, 'Reset 3D view',
                           color='#303030', hovercolor='#505050')
-    save_button_ax = fig.add_axes([0.32, 0.025, 0.21, 0.045])
+    replay_button_ax = fig.add_axes([0.22, 0.025, 0.20, 0.045])
+    replay_button = Button(replay_button_ax, 'Return to live' if replaying else 'Open CSV replay...',
+                           color='#303030', hovercolor='#505050')
+    save_button_ax = fig.add_axes([0.45, 0.025, 0.17, 0.045])
     save_button = Button(save_button_ax, 'Save diagram...',
                          color='#303030', hovercolor='#505050')
-    record_button_ax = fig.add_axes([0.58, 0.025, 0.27, 0.045])
+    record_button_ax = fig.add_axes([0.64, 0.025, 0.33, 0.045])
     record_button = Button(record_button_ax, 'Start CSV + diagram recording',
                            color='#303030', hovercolor='#505050')
-    if args.replay is not None:
+    if replaying:
         record_button_ax.set_visible(False)
-    recording_label = 'CSV replay' if args.replay is not None else 'not recording'
+    recording_label = 'CSV replay' if replaying else 'not recording'
     save_status = ''
     diagram_directory = args.csv.parent / f'{args.csv.stem}_diagrams'
     diagram_recording = False
@@ -411,7 +524,7 @@ def main():
             root = tk.Tk()
             root.withdraw()
             root.attributes('-topmost', True)
-            initial_directory = args.csv.parent
+            initial_directory = replay_path.parent if replaying else args.csv.parent
             if not initial_directory.is_dir():
                 initial_directory = Path(__file__).resolve().parent
             output = filedialog.asksaveasfilename(
@@ -445,10 +558,128 @@ def main():
             save_status = f'Diagram save error: {exc}'
             print(save_status, flush=True)
 
+    def toggle_replay(_):
+        nonlocal replaying, replay_path, replay_cancel, replay_worker
+        nonlocal replay_events, replay_commands, replay_frames, replay_ready
+        nonlocal replay_loading, replay_error, replay_generation, replay_pending
+        nonlocal replay_index, replay_last_index, replay_speed, replay_playing
+        nonlocal replay_elapsed, replay_started, replay_base_ns, worker
+        nonlocal recording_label, diagram_recording, save_status
+        if replaying:
+            replay_cancel.set()
+            if replay_worker is not None:
+                replay_worker.join(timeout=0.2)
+            replay_worker = None
+            replaying = False
+            replay_path = None
+            replay_events = queue.Queue(maxsize=4)
+            replay_commands = queue.Queue(maxsize=1)
+            replay_frames = []
+            replay_ready = False
+            replay_loading = False
+            replay_error = ''
+            replay_generation = 0
+            replay_pending = None
+            replay_index = 0
+            replay_last_index = -1
+            replay_speed = 1.0
+            replay_playing = False
+            replay_elapsed = 0.0
+            replay_base_ns = 0
+            replay_cancel = threading.Event()
+            history.clear()
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            start_live_receiver()
+            recording_label = 'not recording'
+            diagram_recording = False
+            record_button.label.set_text('Start CSV + diagram recording')
+            record_button_ax.set_visible(True)
+            replay_button.label.set_text('Open CSV replay...')
+            save_status = ''
+            status.set_text(f'CTLRR-540 raw | waiting for frames | CSV: {args.csv}')
+            fig.canvas.draw_idle()
+            return
+
+        if recording.is_set():
+            save_status = 'Stop recording before opening a replay.'
+            return
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except ImportError as exc:
+            save_status = f'Could not open CSV picker: {exc}'
+            return
+
+        root = None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            initial_directory = args.csv.parent
+            if not initial_directory.is_dir():
+                initial_directory = Path(__file__).resolve().parent
+            selected = filedialog.askopenfilename(
+                parent=root,
+                title='Select point-cloud CSV to replay',
+                initialdir=str(initial_directory),
+                filetypes=(('CSV files', '*.csv'), ('All files', '*.*')),
+            )
+        except tk.TclError as exc:
+            save_status = f'Could not open CSV picker: {exc}'
+            return
+        finally:
+            if root is not None:
+                root.destroy()
+        if not selected:
+            return
+
+        replay_cancel.set()
+        replay_cancel = threading.Event()
+        if worker is not None:
+            receiver_stop.set()
+            worker.join(timeout=1)
+            worker = None
+        replay_path = Path(selected)
+        replay_events = queue.Queue(maxsize=4)
+        replay_commands = queue.Queue(maxsize=1)
+        replay_frames = []
+        replay_ready = False
+        replay_loading = True
+        replay_error = ''
+        replay_generation = 0
+        replay_pending = None
+        replay_index = 0
+        replay_last_index = -1
+        replay_speed = 1.0
+        replay_playing = False
+        replay_elapsed = 0.0
+        replay_started = time.monotonic()
+        replay_base_ns = 0
+        history.clear()
+        replaying = True
+        diagram_recording = False
+        record_button_ax.set_visible(False)
+        replay_button.label.set_text('Return to live')
+        save_status = ''
+        replay_worker = threading.Thread(
+            target=replay_reader,
+            args=(replay_path, replay_events, replay_commands, stop, replay_cancel),
+            daemon=True,
+        )
+        replay_worker.start()
+        status.set_text(f'REPLAY | indexing {replay_path.name} in background...')
+        fig.canvas.draw_idle()
+
     def update(_):
         nonlocal sc_3d, recording_label, diagram_recording, save_status
         nonlocal diagram_count, last_diagram_time
         nonlocal replay_index, replay_last_index, replay_elapsed, replay_playing
+        nonlocal replay_frames, replay_ready, replay_loading, replay_error
+        nonlocal replay_base_ns, replay_pending, replay_started
         while True:
             try:
                 state, message = status_queue.get_nowait()
@@ -477,36 +708,60 @@ def main():
                 diagram_recording = False
                 record_button.label.set_text('Start CSV + diagram recording')
         now = time.monotonic()
-        if args.replay is None:
+        if not replaying:
             while True:
                 try:
                     history.append(q.get_nowait())
                 except queue.Empty:
                     break
         else:
+            while replay_pending is None:
+                try:
+                    event = replay_events.get_nowait()
+                except queue.Empty:
+                    break
+                if event[0] == 'ready':
+                    replay_frames = event[1]
+                    replay_base_ns = replay_frames[0][0]
+                    replay_ready = True
+                    replay_loading = False
+                    replay_started = now
+                    replay_playing = True
+                elif event[0] == 'error':
+                    replay_error = event[1]
+                    replay_loading = False
+                elif event[1] == replay_generation:
+                    replay_pending = (event[2], event[3])
             elapsed = replay_elapsed
             if replay_playing:
                 elapsed += (now - replay_started) * replay_speed
-            while replay_index < len(replay_frames):
-                frame = replay_frames[replay_index]
+            if replay_ready and replay_pending is not None:
+                frame_index, frame = replay_pending
                 frame_elapsed = max(0, frame[0] - replay_base_ns) / 1_000_000_000
-                if frame_elapsed > elapsed:
-                    break
-                age = (elapsed - frame_elapsed) / replay_speed
-                history.append((now - age, frame[1], frame[2], frame[4], frame[3]))
-                replay_last_index = replay_index
-                replay_index += 1
-            last_elapsed = max(0, replay_frames[-1][0] - replay_base_ns) / 1_000_000_000
-            if replay_playing and replay_index == len(replay_frames) and elapsed >= last_elapsed:
-                replay_elapsed = last_elapsed
-                replay_playing = False
-        if args.replay is None or replay_playing:
+                if frame_elapsed <= elapsed:
+                    age = (elapsed - frame_elapsed) / replay_speed
+                    history.append((now - age, frame[1], frame[2], frame[4], frame[3]))
+                    replay_last_index = frame_index
+                    replay_index = frame_index + 1
+                    replay_pending = None
+            if replay_ready and replay_playing:
+                last_elapsed = max(0, replay_frames[-1][0] - replay_base_ns) / 1_000_000_000
+                if replay_last_index == len(replay_frames) - 1 and elapsed >= last_elapsed:
+                    replay_elapsed = last_elapsed
+                    replay_playing = False
+        if not replaying or replay_playing:
             cutoff = now - args.history_ms / 1000.0
             while history and history[0][0] < cutoff:
                 history.popleft()
-        points = [pt for _, _, _, frame_points, _ in history for pt in frame_points]
-        if points:
-            arr = np.asarray(points, dtype=float)
+        if not replaying:
+            points = [pt for _, _, _, frame_points, _ in history for pt in frame_points]
+            arr = np.asarray(points, dtype=float) if points else np.empty((0, 10))
+        else:
+            replay_point_frames = [frame_points for _, _, _, frame_points, _ in history]
+            arr = (np.concatenate(replay_point_frames, axis=0)
+                   if replay_point_frames else np.empty((0, 3)))
+        point_count = len(arr)
+        if point_count:
             if len(arr) > MAX_2D_DISPLAY_POINTS:
                 indices = np.linspace(0, len(arr) - 1, MAX_2D_DISPLAY_POINTS, dtype=int)
                 display_arr = arr[indices]
@@ -531,28 +786,34 @@ def main():
             for sc in (sc_xy, sc_yz, sc_xz):
                 sc.set_offsets(empty)
             sc_xy.set_array(np.array([]))
-        if args.replay is not None:
-            if replay_last_index >= 0:
+        if replaying:
+            if replay_error:
+                status.set_text(f'REPLAY ERROR | {replay_error}')
+            elif replay_loading:
+                status.set_text(f'REPLAY | indexing {replay_path.name} in background...')
+            elif replay_ready and replay_last_index >= 0:
                 playback_state = 'PLAYING' if replay_playing else 'PAUSED'
-                if replay_index == len(replay_frames) and not replay_playing:
+                if replay_last_index == len(replay_frames) - 1 and not replay_playing:
                     playback_state = 'ENDED'
                 latest = replay_frames[replay_last_index]
                 status.set_text(
                     f'REPLAY | frame {replay_last_index + 1}/{len(replay_frames)} '
-                    f'({latest[2]}) | {len(points)} points | {playback_state} at {replay_speed:g}x '
+                    f'({latest[2]}) | {point_count} points | {playback_state} at {replay_speed:g}x '
                     '| Space pause/resume | Left/Right step | +/- speed'
                 )
+            elif replay_ready:
+                status.set_text(f'REPLAY | ready: {replay_path.name}')
             else:
-                status.set_text(f'REPLAY | {args.replay.name} | loading first frame')
+                status.set_text(f'REPLAY | opening {replay_path.name}')
         elif history:
             latest = history[-1]
-            status.set_text(f'CTLRR-540 raw | frame {latest[2]} | {len(points)} points | '
+            status.set_text(f'CTLRR-540 raw | frame {latest[2]} | {point_count} points | '
                             f'{args.history_ms} ms accumulation | valid={latest[4]} | {recording_label}')
         else:
             status.set_text(f'CTLRR-540 raw | waiting for frames | {recording_label}')
         if save_status:
             status.set_text(f'{status.get_text()} | {save_status}')
-        if args.replay is None and diagram_recording and history and time.monotonic() - last_diagram_time >= 1.0:
+        if not replaying and diagram_recording and history and time.monotonic() - last_diagram_time >= 1.0:
             diagram_path = diagram_directory / f'point_cloud_{diagram_count:06d}.png'
             try:
                 fig.savefig(diagram_path, dpi=100, facecolor=fig.get_facecolor())
@@ -569,19 +830,40 @@ def main():
 
     def on_close(_):
         stop.set()
+        receiver_stop.set()
+        replay_cancel.set()
 
     fig.canvas.mpl_connect('close_event', on_close)
     reset_button.on_clicked(reset_3d_view)
     save_button.on_clicked(save_diagram)
-    if args.replay is None:
-        record_button.on_clicked(toggle_recording)
+    record_button.on_clicked(toggle_recording)
+    replay_button.on_clicked(toggle_replay)
     animation = FuncAnimation(fig, update, interval=50, blit=False, cache_frame_data=False)
     dragging_3d = False
+
+    def request_replay_frame(frame_index):
+        nonlocal replay_generation, replay_pending, replay_index
+        nonlocal replay_last_index, replay_elapsed, replay_playing
+        replay_generation += 1
+        while True:
+            try:
+                replay_commands.get_nowait()
+            except queue.Empty:
+                break
+        replay_commands.put_nowait((replay_generation, frame_index))
+        replay_pending = None
+        replay_index = frame_index
+        replay_last_index = -1
+        replay_elapsed = max(
+            0, replay_frames[frame_index][0] - replay_base_ns
+        ) / 1_000_000_000
+        replay_playing = False
+        history.clear()
 
     def on_key_press(event):
         nonlocal replay_index, replay_last_index, replay_speed
         nonlocal replay_elapsed, replay_started, replay_playing
-        if args.replay is None:
+        if not replaying or not replay_ready:
             return
         now = time.monotonic()
         if event.key in (' ', 'space'):
@@ -589,26 +871,15 @@ def main():
                 replay_elapsed += (now - replay_started) * replay_speed
                 replay_playing = False
             else:
-                if replay_index >= len(replay_frames):
-                    history.clear()
-                    replay_index = 0
-                    replay_last_index = -1
-                    replay_elapsed = 0.0
+                if replay_last_index == len(replay_frames) - 1:
+                    request_replay_frame(0)
                 replay_started = now
                 replay_playing = True
         elif event.key in ('left', 'right'):
-            current_index = replay_last_index if replay_last_index >= 0 else 0
+            current_index = replay_last_index if replay_last_index >= 0 else replay_index
             step = -1 if event.key == 'left' else 1
             target_index = min(max(current_index + step, 0), len(replay_frames) - 1)
-            replay_elapsed = max(
-                0, replay_frames[target_index][0] - replay_base_ns
-            ) / 1_000_000_000
-            replay_index = target_index + 1
-            replay_last_index = target_index
-            replay_playing = False
-            history.clear()
-            frame = replay_frames[target_index]
-            history.append((now, frame[1], frame[2], frame[4], frame[3]))
+            request_replay_frame(target_index)
         elif event.key in ('+', '=', 'up'):
             position = replay_elapsed
             if replay_playing:
@@ -640,15 +911,26 @@ def main():
 
     fig.canvas.mpl_connect('button_press_event', on_mouse_press)
     fig.canvas.mpl_connect('button_release_event', on_mouse_release)
+    if replaying:
+        replay_worker = threading.Thread(
+            target=replay_reader,
+            args=(replay_path, replay_events, replay_commands, stop, replay_cancel),
+            daemon=True,
+        )
+        replay_worker.start()
     try:
         plt.show()
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        receiver_stop.set()
+        replay_cancel.set()
         plt.close(fig)
         if worker is not None:
             worker.join(timeout=2)
+        if replay_worker is not None:
+            replay_worker.join(timeout=2)
         del animation
 
 
