@@ -372,7 +372,8 @@ def receiver(args, out_queue, stop, recording, status_queue):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--interface', default='192.168.195.5')
+    p.add_argument('--interface', default='0.0.0.0',
+                   help='Multicast interface IP (default: let the OS choose).')
     p.add_argument('--group', default='224.0.2.6')
     p.add_argument('--port', type=int, default=51277)
     p.add_argument('--point-stride', type=int, default=72)
@@ -399,6 +400,8 @@ def main():
     recording = threading.Event()
     status_queue = queue.Queue()
     replaying = args.replay is not None
+    display_lateral_limit = max(args.lateral_limit, args.max_range) if replaying else args.lateral_limit
+    display_forward_limit = max(args.forward_limit, args.max_range) if replaying else args.forward_limit
     replay_path = args.replay
     replay_frames = []
     replay_events = queue.Queue(maxsize=4)
@@ -449,16 +452,16 @@ def main():
                           vmin=-args.height_limit, vmax=args.height_limit)
     ax_3d.set(title='3D point cloud', xlabel='X lateral (m)',
               ylabel='Y forward (m)', zlabel='Z vertical (m)',
-              xlim=(-args.lateral_limit, args.lateral_limit),
-              ylim=(0, args.forward_limit), zlim=(-args.height_limit, args.height_limit))
-    ax_3d.set_box_aspect((2 * args.lateral_limit, args.forward_limit, 2 * args.height_limit))
+              xlim=(-display_lateral_limit, display_lateral_limit),
+              ylim=(0, display_forward_limit), zlim=(-args.height_limit, args.height_limit))
+    ax_3d.set_box_aspect((2 * display_lateral_limit, display_forward_limit, 2 * args.height_limit))
     ax_3d.view_init(elev=DEFAULT_3D_ELEVATION, azim=DEFAULT_3D_AZIMUTH)
     ax_xy.set(title='XY - top', xlabel='X lateral (m)', ylabel='Y forward (m)',
-              xlim=(-args.lateral_limit, args.lateral_limit), ylim=(0, args.forward_limit))
+              xlim=(-display_lateral_limit, display_lateral_limit), ylim=(0, display_forward_limit))
     ax_yz.set(title='YZ - side', xlabel='Y forward (m)', ylabel='Z vertical (m)',
-              xlim=(0, args.forward_limit), ylim=(-args.height_limit, args.height_limit))
+              xlim=(0, display_forward_limit), ylim=(-args.height_limit, args.height_limit))
     ax_xz.set(title='XZ - front', xlabel='X lateral (m)', ylabel='Z vertical (m)',
-              xlim=(-args.lateral_limit, args.lateral_limit), ylim=(-args.height_limit, args.height_limit))
+              xlim=(-display_lateral_limit, display_lateral_limit), ylim=(-args.height_limit, args.height_limit))
     for ax in (ax_3d, ax_xy, ax_yz, ax_xz):
         ax.set_facecolor('white')
         ax.tick_params(colors='#222222')
@@ -562,16 +565,16 @@ def main():
         status_message = ''
 
     def reset_3d_view(_):
-        ax_3d.set_xlim(-args.lateral_limit, args.lateral_limit)
-        ax_3d.set_ylim(0, args.forward_limit)
+        ax_3d.set_xlim(-display_lateral_limit, display_lateral_limit)
+        ax_3d.set_ylim(0, display_forward_limit)
         ax_3d.set_zlim(-args.height_limit, args.height_limit)
-        ax_3d.set_box_aspect((2 * args.lateral_limit, args.forward_limit, 2 * args.height_limit))
+        ax_3d.set_box_aspect((2 * display_lateral_limit, display_forward_limit, 2 * args.height_limit))
         ax_3d.view_init(elev=DEFAULT_3D_ELEVATION, azim=DEFAULT_3D_AZIMUTH)
-        ax_xy.set_xlim(-args.lateral_limit, args.lateral_limit)
-        ax_xy.set_ylim(0, args.forward_limit)
-        ax_yz.set_xlim(0, args.forward_limit)
+        ax_xy.set_xlim(-display_lateral_limit, display_lateral_limit)
+        ax_xy.set_ylim(0, display_forward_limit)
+        ax_yz.set_xlim(0, display_forward_limit)
         ax_yz.set_ylim(-args.height_limit, args.height_limit)
-        ax_xz.set_xlim(-args.lateral_limit, args.lateral_limit)
+        ax_xz.set_xlim(-display_lateral_limit, display_lateral_limit)
         ax_xz.set_ylim(-args.height_limit, args.height_limit)
         if fov_visible:
             draw_fov_grid()
@@ -700,12 +703,15 @@ def main():
         nonlocal replay_index, replay_last_index, replay_speed, replay_playing
         nonlocal replay_elapsed, replay_started, replay_base_ns, worker
         nonlocal recording_label, status_message
+        nonlocal display_lateral_limit, display_forward_limit
         if replaying:
             replay_cancel.set()
             if replay_worker is not None:
                 replay_worker.join(timeout=0.2)
             replay_worker = None
             replaying = False
+            display_lateral_limit = args.lateral_limit
+            display_forward_limit = args.forward_limit
             replay_path = None
             replay_events = queue.Queue(maxsize=4)
             replay_commands = queue.Queue(maxsize=1)
@@ -729,6 +735,7 @@ def main():
                 except queue.Empty:
                     break
             start_live_receiver()
+            reset_3d_view(None)
             recording_label = 'not recording'
             record_button.label.set_text('Start CSV recording')
             record_button_ax.set_visible(True)
@@ -795,6 +802,9 @@ def main():
         replay_base_ns = 0
         history.clear()
         replaying = True
+        display_lateral_limit = max(args.lateral_limit, args.max_range)
+        display_forward_limit = max(args.forward_limit, args.max_range)
+        reset_3d_view(None)
         record_button_ax.set_visible(False)
         replay_button.label.set_text('Return to live')
         status_message = ''
@@ -858,8 +868,8 @@ def main():
                 frame_index, frame = replay_pending
                 frame_elapsed = max(0, frame[0] - replay_base_ns) / 1_000_000_000
                 if frame_elapsed <= elapsed:
-                    age = (elapsed - frame_elapsed) / replay_speed
-                    history.append((now - age, frame[1], frame[2], frame[4], frame[3]))
+                    history.clear()
+                    history.append((now, frame[1], frame[2], frame[4], frame[3]))
                     replay_last_index = frame_index
                     replay_index = frame_index + 1
                     replay_pending = None
@@ -868,7 +878,7 @@ def main():
                 if replay_last_index == len(replay_frames) - 1 and elapsed >= last_elapsed:
                     replay_elapsed = last_elapsed
                     replay_playing = False
-        if not replaying or replay_playing:
+        if not replaying:
             cutoff = now - args.history_ms / 1000.0
             while history and history[0][0] < cutoff:
                 history.popleft()
