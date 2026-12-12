@@ -10,6 +10,7 @@ from array import array
 import csv
 import math
 import queue
+import re
 import socket
 import struct
 import threading
@@ -494,12 +495,72 @@ def main():
     last_diagram_time = 0.0
 
     def toggle_recording(_):
+        nonlocal diagram_directory, save_status
+        nonlocal diagram_count, last_diagram_time
         if recording.is_set():
             recording.clear()
             record_button.label.set_text('Start CSV + diagram recording')
-        else:
-            recording.set()
-            record_button.label.set_text('Starting recording...')
+            return
+
+        try:
+            import tkinter as tk
+            from tkinter import simpledialog
+        except ImportError as exc:
+            save_status = f'Could not open recording name prompt: {exc}'
+            print(save_status, flush=True)
+            return
+
+        root = None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes('-topmost', True)
+            bag_name = simpledialog.askstring(
+                'Name recording',
+                'Enter a name for this recording:',
+                initialvalue=f'radar_capture_{time.strftime("%Y%m%d_%H%M%S")}',
+                parent=root,
+            )
+        except tk.TclError as exc:
+            save_status = f'Could not open recording name prompt: {exc}'
+            print(save_status, flush=True)
+            return
+        finally:
+            if root is not None:
+                root.destroy()
+
+        if bag_name is None:
+            return
+        bag_name = bag_name.strip()
+        if bag_name.lower().endswith('.csv'):
+            bag_name = bag_name[:-4]
+        bag_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', bag_name).rstrip(' .')
+        if not bag_name or bag_name in ('.', '..'):
+            save_status = 'Recording name must contain at least one valid filename character.'
+            print(save_status, flush=True)
+            return
+        if bag_name.upper().split('.')[0] in {
+            'CON', 'PRN', 'AUX', 'NUL',
+            *(f'COM{i}' for i in range(1, 10)),
+            *(f'LPT{i}' for i in range(1, 10)),
+        }:
+            save_status = f'"{bag_name}" is reserved by Windows; choose another recording name.'
+            print(save_status, flush=True)
+            return
+
+        output_path = args.csv.parent / f'{bag_name}.csv'
+        output_diagrams = args.csv.parent / f'{bag_name}_diagrams'
+        if output_path.exists() or output_diagrams.exists():
+            save_status = f'Recording name already exists: {output_path} or {output_diagrams}'
+            print(save_status, flush=True)
+            return
+        args.csv = output_path
+        diagram_directory = output_diagrams
+        diagram_count = 0
+        last_diagram_time = 0.0
+        recording.set()
+        record_button.label.set_text('Starting recording...')
+        save_status = ''
 
     def reset_3d_view(_):
         ax_3d.set_xlim(-args.lateral_limit, args.lateral_limit)
