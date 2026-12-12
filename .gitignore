@@ -1,0 +1,14 @@
+# Radar experimental data
+/raw points/
+/raw_points_live*.csv
+*.bin
+*.pcap
+*.dat
+
+# Python temporary files
+__pycache__/
+*.pyc
+
+# Virtual environments
+venv/
+.venv/
