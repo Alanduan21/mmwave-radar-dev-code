@@ -385,9 +385,9 @@ def main():
     p.add_argument('--show-incomplete', action='store_true')
     p.add_argument('--allow-tail-mismatch', action=argparse.BooleanOptionalAction, default=True,
                    help='PROVISIONAL: display frames with matching counts but mismatched tail ID')
-    p.add_argument('--lateral-limit', type=float, default=50.0)
-    p.add_argument('--forward-limit', type=float, default=50.0)
-    p.add_argument('--height-limit', type=float, default=50.0)
+    p.add_argument('--lateral-limit', type=float, default=40.0)
+    p.add_argument('--forward-limit', type=float, default=40.0)
+    p.add_argument('--height-limit', type=float, default=20.0)
     args = p.parse_args()
     if args.csv is None:
         args.csv = (Path(__file__).resolve().parent / 'raw points' /
