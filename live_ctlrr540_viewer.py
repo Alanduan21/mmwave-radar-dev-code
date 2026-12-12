@@ -244,7 +244,7 @@ def receiver(args, out_queue, stop, recording, status_queue):
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
         sock.settimeout(0.3)
         print(f'[READY] {args.group}:{args.port} via {args.interface}; '
-              f'CSV recording target: {args.csv}', flush=True)
+              f'CSV recordings folder: {args.recordings_root}', flush=True)
         while not stop.is_set():
             if recording.is_set() and csv_file is None:
                 try:
@@ -379,7 +379,7 @@ def main():
     p.add_argument('--max-range', type=float, default=50.0)
     p.add_argument('--history-ms', type=int, default=250)
     p.add_argument('--csv', type=Path, default=None,
-                   help='CSV output path (default: raw points/raw_points_live_<timestamp>.csv)')
+                   help='Base output path; named recordings are saved in subfolders under its parent.')
     p.add_argument('--replay', type=Path, default=None,
                    help='Replay a point-cloud CSV instead of listening for live UDP data.')
     p.add_argument('--show-incomplete', action='store_true')
@@ -392,6 +392,7 @@ def main():
     if args.csv is None:
         args.csv = (Path(__file__).resolve().parent / 'raw points' /
                     f'raw_points_live_{time.strftime("%Y%m%d_%H%M%S")}.csv')
+    args.recordings_root = args.csv.parent
     q = queue.Queue(maxsize=16)
     stop = threading.Event()
     receiver_stop = threading.Event()
@@ -549,9 +550,10 @@ def main():
             print(status_message, flush=True)
             return
 
-        output_path = args.csv.parent / f'{bag_name}.csv'
-        if output_path.exists():
-            status_message = f'Recording already exists: {output_path}'
+        output_directory = args.recordings_root / bag_name
+        output_path = output_directory / f'{bag_name}.csv'
+        if output_directory.exists():
+            status_message = f'Recording folder already exists: {output_directory}'
             print(status_message, flush=True)
             return
         args.csv = output_path
