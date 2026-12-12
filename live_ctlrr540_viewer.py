@@ -28,8 +28,8 @@ ENVELOPE = struct.Struct('<HIHH')
 POINT_PREFIX = struct.Struct('<BBbbHH7f')  # first 36 bytes of 72-byte record
 RAW_HEADER_MIN = 28
 RAW_TAIL_MIN = 11
-DEFAULT_3D_ELEVATION = 30
-DEFAULT_3D_AZIMUTH = -60
+DEFAULT_3D_ELEVATION = 90
+DEFAULT_3D_AZIMUTH = -90
 MAX_2D_DISPLAY_POINTS = 5000
 MAX_3D_DISPLAY_POINTS = 1500
 CSV_COLUMNS = [
@@ -383,9 +383,9 @@ def main():
     p.add_argument('--show-incomplete', action='store_true')
     p.add_argument('--allow-tail-mismatch', action=argparse.BooleanOptionalAction, default=True,
                    help='PROVISIONAL: display frames with matching counts but mismatched tail ID')
-    p.add_argument('--lateral-limit', type=float, default=10.0)
-    p.add_argument('--forward-limit', type=float, default=20.0)
-    p.add_argument('--height-limit', type=float, default=5.0)
+    p.add_argument('--lateral-limit', type=float, default=50.0)
+    p.add_argument('--forward-limit', type=float, default=50.0)
+    p.add_argument('--height-limit', type=float, default=50.0)
     args = p.parse_args()
     if args.csv is None:
         args.csv = (Path(__file__).resolve().parent / 'raw points' /
@@ -432,7 +432,7 @@ def main():
     replay_base_ns = 0
 
     fig = plt.figure(figsize=(17, 10))
-    fig.patch.set_facecolor('#171717')
+    fig.patch.set_facecolor('white')
     grid = fig.add_gridspec(3, 2, width_ratios=(2.4, 1))
     ax_3d = fig.add_subplot(grid[:, 0], projection='3d')
     ax_xy = fig.add_subplot(grid[0, 1])
@@ -457,14 +457,16 @@ def main():
     ax_xz.set(title='XZ - front', xlabel='X lateral (m)', ylabel='Z vertical (m)',
               xlim=(-args.lateral_limit, args.lateral_limit), ylim=(-args.height_limit, args.height_limit))
     for ax in (ax_3d, ax_xy, ax_yz, ax_xz):
-        ax.set_facecolor('#101010')
-        ax.tick_params(colors='#dddddd')
-        ax.xaxis.label.set_color('#dddddd')
-        ax.yaxis.label.set_color('#dddddd')
-        ax.title.set_color('#eeeeee')
-        ax.grid(color='#52645b', alpha=0.65)
-    ax_3d.zaxis.label.set_color('#dddddd')
-    ax_3d.zaxis.set_tick_params(colors='#dddddd')
+        ax.set_facecolor('white')
+        ax.tick_params(colors='#222222')
+        ax.xaxis.label.set_color('#222222')
+        ax.yaxis.label.set_color('#222222')
+        ax.title.set_color('#111111')
+        ax.grid(color='#a8a8a8', alpha=0.85, linewidth=0.8)
+    for axis in (ax_3d.xaxis, ax_3d.yaxis, ax_3d.zaxis):
+        axis.set_pane_color((1.0, 1.0, 1.0, 1.0))
+    ax_3d.zaxis.label.set_color('#222222')
+    ax_3d.zaxis.set_tick_params(colors='#222222')
     ax_xy.scatter([0], [0], marker='^', s=65, c='black', zorder=5)
     ax_3d.scatter([0], [0], [0], marker='^', s=65, c='black')
     if replaying:
@@ -472,42 +474,34 @@ def main():
                           'Space: pause/resume | Left/Right: step | +/-: speed')
     else:
         initial_status = f'CTLRR-540 raw | waiting for frames | CSV: {args.csv}'
-    status = fig.suptitle(initial_status, color='#eeeeee')
+    status = fig.suptitle(initial_status, color='#111111')
     reset_button_ax = fig.add_axes([0.03, 0.025, 0.17, 0.045])
     reset_button = Button(reset_button_ax, 'Reset 3D view',
-                          color='#303030', hovercolor='#505050')
+                          color='#e8e8e8', hovercolor='#d0d0d0')
     replay_button_ax = fig.add_axes([0.22, 0.025, 0.20, 0.045])
     replay_button = Button(replay_button_ax, 'Return to live' if replaying else 'Open CSV replay...',
-                           color='#303030', hovercolor='#505050')
-    save_button_ax = fig.add_axes([0.45, 0.025, 0.17, 0.045])
-    save_button = Button(save_button_ax, 'Save diagram...',
-                         color='#303030', hovercolor='#505050')
-    record_button_ax = fig.add_axes([0.64, 0.025, 0.33, 0.045])
-    record_button = Button(record_button_ax, 'Start CSV + diagram recording',
-                           color='#303030', hovercolor='#505050')
+                           color='#e8e8e8', hovercolor='#d0d0d0')
+    record_button_ax = fig.add_axes([0.46, 0.025, 0.5, 0.045])
+    record_button = Button(record_button_ax, 'Start CSV recording',
+                           color='#e8e8e8', hovercolor='#d0d0d0')
     if replaying:
         record_button_ax.set_visible(False)
     recording_label = 'CSV replay' if replaying else 'not recording'
-    save_status = ''
-    diagram_directory = args.csv.parent / f'{args.csv.stem}_diagrams'
-    diagram_recording = False
-    diagram_count = 0
-    last_diagram_time = 0.0
+    status_message = ''
 
     def toggle_recording(_):
-        nonlocal diagram_directory, save_status
-        nonlocal diagram_count, last_diagram_time
+        nonlocal status_message
         if recording.is_set():
             recording.clear()
-            record_button.label.set_text('Start CSV + diagram recording')
+            record_button.label.set_text('Start CSV recording')
             return
 
         try:
             import tkinter as tk
             from tkinter import simpledialog
         except ImportError as exc:
-            save_status = f'Could not open recording name prompt: {exc}'
-            print(save_status, flush=True)
+            status_message = f'Could not open recording name prompt: {exc}'
+            print(status_message, flush=True)
             return
 
         root = None
@@ -522,8 +516,8 @@ def main():
                 parent=root,
             )
         except tk.TclError as exc:
-            save_status = f'Could not open recording name prompt: {exc}'
-            print(save_status, flush=True)
+            status_message = f'Could not open recording name prompt: {exc}'
+            print(status_message, flush=True)
             return
         finally:
             if root is not None:
@@ -536,31 +530,27 @@ def main():
             bag_name = bag_name[:-4]
         bag_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', bag_name).rstrip(' .')
         if not bag_name or bag_name in ('.', '..'):
-            save_status = 'Recording name must contain at least one valid filename character.'
-            print(save_status, flush=True)
+            status_message = 'Recording name must contain at least one valid filename character.'
+            print(status_message, flush=True)
             return
         if bag_name.upper().split('.')[0] in {
             'CON', 'PRN', 'AUX', 'NUL',
             *(f'COM{i}' for i in range(1, 10)),
             *(f'LPT{i}' for i in range(1, 10)),
         }:
-            save_status = f'"{bag_name}" is reserved by Windows; choose another recording name.'
-            print(save_status, flush=True)
+            status_message = f'"{bag_name}" is reserved by Windows; choose another recording name.'
+            print(status_message, flush=True)
             return
 
         output_path = args.csv.parent / f'{bag_name}.csv'
-        output_diagrams = args.csv.parent / f'{bag_name}_diagrams'
-        if output_path.exists() or output_diagrams.exists():
-            save_status = f'Recording name already exists: {output_path} or {output_diagrams}'
-            print(save_status, flush=True)
+        if output_path.exists():
+            status_message = f'Recording already exists: {output_path}'
+            print(status_message, flush=True)
             return
         args.csv = output_path
-        diagram_directory = output_diagrams
-        diagram_count = 0
-        last_diagram_time = 0.0
         recording.set()
         record_button.label.set_text('Starting recording...')
-        save_status = ''
+        status_message = ''
 
     def reset_3d_view(_):
         ax_3d.set_xlim(-args.lateral_limit, args.lateral_limit)
@@ -570,62 +560,13 @@ def main():
         ax_3d.view_init(elev=DEFAULT_3D_ELEVATION, azim=DEFAULT_3D_AZIMUTH)
         fig.canvas.draw_idle()
 
-    def save_diagram(_):
-        nonlocal save_status
-        try:
-            import tkinter as tk
-            from tkinter import filedialog
-        except ImportError as exc:
-            save_status = f'Diagram save error: {exc}'
-            print(save_status, flush=True)
-            return
-
-        root = None
-        try:
-            root = tk.Tk()
-            root.withdraw()
-            root.attributes('-topmost', True)
-            initial_directory = replay_path.parent if replaying else args.csv.parent
-            if not initial_directory.is_dir():
-                initial_directory = Path(__file__).resolve().parent
-            output = filedialog.asksaveasfilename(
-                parent=root,
-                title='Save point cloud diagram',
-                initialdir=str(initial_directory),
-                initialfile=f'point_cloud_{time.strftime("%Y%m%d_%H%M%S")}.png',
-                defaultextension='.png',
-                filetypes=(('PNG image', '*.png'),),
-                confirmoverwrite=True,
-            )
-        except tk.TclError as exc:
-            save_status = f'Diagram save error: {exc}'
-            print(save_status, flush=True)
-            return
-        finally:
-            if root is not None:
-                root.destroy()
-
-        if not output:
-            return
-        save_path = Path(output)
-        if save_path.suffix.lower() != '.png':
-            save_path = save_path.with_suffix('.png')
-        try:
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            fig.savefig(save_path, format='png', dpi=100, facecolor=fig.get_facecolor())
-            save_status = f'Diagram saved: {save_path}'
-            print(save_status, flush=True)
-        except OSError as exc:
-            save_status = f'Diagram save error: {exc}'
-            print(save_status, flush=True)
-
     def toggle_replay(_):
         nonlocal replaying, replay_path, replay_cancel, replay_worker
         nonlocal replay_events, replay_commands, replay_frames, replay_ready
         nonlocal replay_loading, replay_error, replay_generation, replay_pending
         nonlocal replay_index, replay_last_index, replay_speed, replay_playing
         nonlocal replay_elapsed, replay_started, replay_base_ns, worker
-        nonlocal recording_label, diagram_recording, save_status
+        nonlocal recording_label, status_message
         if replaying:
             replay_cancel.set()
             if replay_worker is not None:
@@ -656,23 +597,22 @@ def main():
                     break
             start_live_receiver()
             recording_label = 'not recording'
-            diagram_recording = False
-            record_button.label.set_text('Start CSV + diagram recording')
+            record_button.label.set_text('Start CSV recording')
             record_button_ax.set_visible(True)
             replay_button.label.set_text('Open CSV replay...')
-            save_status = ''
+            status_message = ''
             status.set_text(f'CTLRR-540 raw | waiting for frames | CSV: {args.csv}')
             fig.canvas.draw_idle()
             return
 
         if recording.is_set():
-            save_status = 'Stop recording before opening a replay.'
+            status_message = 'Stop recording before opening a replay.'
             return
         try:
             import tkinter as tk
             from tkinter import filedialog
         except ImportError as exc:
-            save_status = f'Could not open CSV picker: {exc}'
+            status_message = f'Could not open CSV picker: {exc}'
             return
 
         root = None
@@ -690,7 +630,7 @@ def main():
                 filetypes=(('CSV files', '*.csv'), ('All files', '*.*')),
             )
         except tk.TclError as exc:
-            save_status = f'Could not open CSV picker: {exc}'
+            status_message = f'Could not open CSV picker: {exc}'
             return
         finally:
             if root is not None:
@@ -722,10 +662,9 @@ def main():
         replay_base_ns = 0
         history.clear()
         replaying = True
-        diagram_recording = False
         record_button_ax.set_visible(False)
         replay_button.label.set_text('Return to live')
-        save_status = ''
+        status_message = ''
         replay_worker = threading.Thread(
             target=replay_reader,
             args=(replay_path, replay_events, replay_commands, stop, replay_cancel),
@@ -736,8 +675,7 @@ def main():
         fig.canvas.draw_idle()
 
     def update(_):
-        nonlocal sc_3d, recording_label, diagram_recording, save_status
-        nonlocal diagram_count, last_diagram_time
+        nonlocal sc_3d, recording_label
         nonlocal replay_index, replay_last_index, replay_elapsed, replay_playing
         nonlocal replay_frames, replay_ready, replay_loading, replay_error
         nonlocal replay_base_ns, replay_pending, replay_started
@@ -747,27 +685,14 @@ def main():
             except queue.Empty:
                 break
             if state == 'recording':
-                try:
-                    diagram_directory.mkdir(parents=True, exist_ok=True)
-                    diagram_recording = True
-                    recording_label = f'recording to {message}; PNG diagrams: {diagram_directory}'
-                    record_button.label.set_text('Stop recording')
-                    print(f'[DIAGRAM] saving one PNG/second to {diagram_directory}', flush=True)
-                except OSError as exc:
-                    recording.clear()
-                    diagram_recording = False
-                    recording_label = f'Diagram error: {exc}'
-                    record_button.label.set_text('Start CSV + diagram recording')
-                    print(f'[DIAGRAM ERROR] {exc}', flush=True)
+                recording_label = f'recording to {message}'
+                record_button.label.set_text('Stop recording')
             elif state == 'stopped':
-                diagram_recording = False
-                if not recording_label.startswith('Diagram error:'):
-                    recording_label = 'not recording'
-                record_button.label.set_text('Start CSV + diagram recording')
+                recording_label = 'not recording'
+                record_button.label.set_text('Start CSV recording')
             else:
                 recording_label = f'CSV error: {message}'
-                diagram_recording = False
-                record_button.label.set_text('Start CSV + diagram recording')
+                record_button.label.set_text('Start CSV recording')
         now = time.monotonic()
         if not replaying:
             while True:
@@ -872,21 +797,8 @@ def main():
                             f'{args.history_ms} ms accumulation | valid={latest[4]} | {recording_label}')
         else:
             status.set_text(f'CTLRR-540 raw | waiting for frames | {recording_label}')
-        if save_status:
-            status.set_text(f'{status.get_text()} | {save_status}')
-        if not replaying and diagram_recording and history and time.monotonic() - last_diagram_time >= 1.0:
-            diagram_path = diagram_directory / f'point_cloud_{diagram_count:06d}.png'
-            try:
-                fig.savefig(diagram_path, dpi=100, facecolor=fig.get_facecolor())
-                diagram_count += 1
-                last_diagram_time = time.monotonic()
-            except OSError as exc:
-                recording.clear()
-                diagram_recording = False
-                recording_label = f'Diagram error: {exc}'
-                record_button.label.set_text('Start CSV + diagram recording')
-                status.set_text(f'CTLRR-540 raw | {recording_label}')
-                print(f'[DIAGRAM ERROR] {exc}', flush=True)
+        if status_message:
+            status.set_text(f'{status.get_text()} | {status_message}')
         return [sc_xy, sc_yz, sc_xz, sc_3d, status]
 
     def on_close(_):
@@ -896,7 +808,6 @@ def main():
 
     fig.canvas.mpl_connect('close_event', on_close)
     reset_button.on_clicked(reset_3d_view)
-    save_button.on_clicked(save_diagram)
     record_button.on_clicked(toggle_recording)
     replay_button.on_clicked(toggle_replay)
     animation = FuncAnimation(fig, update, interval=50, blit=False, cache_frame_data=False)
