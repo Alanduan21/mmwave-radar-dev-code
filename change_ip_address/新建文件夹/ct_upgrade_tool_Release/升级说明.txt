@@ -1,0 +1,4 @@
+540雷达：CANFD升级,升级需要用：PCAN
+在雷达上电状态：打开升级软件点击upgrade
+断电，
+上电，同时点击stop,等待1s在点击upgrade 
