@@ -30,6 +30,8 @@ RAW_HEADER_MIN = 28
 RAW_TAIL_MIN = 11
 DEFAULT_3D_ELEVATION = 90
 DEFAULT_3D_AZIMUTH = -90
+HORIZONTAL_FOV_DEGREES = 60
+VERTICAL_FOV_DEGREES = 15
 MAX_2D_DISPLAY_POINTS = 5000
 MAX_3D_DISPLAY_POINTS = 1500
 CSV_COLUMNS = [
@@ -475,19 +477,24 @@ def main():
     else:
         initial_status = f'CTLRR-540 raw | waiting for frames | CSV: {args.csv}'
     status = fig.suptitle(initial_status, color='#111111')
-    reset_button_ax = fig.add_axes([0.03, 0.025, 0.17, 0.045])
+    reset_button_ax = fig.add_axes([0.02, 0.025, 0.15, 0.045])
     reset_button = Button(reset_button_ax, 'Reset 3D view',
                           color='#e8e8e8', hovercolor='#d0d0d0')
-    replay_button_ax = fig.add_axes([0.22, 0.025, 0.20, 0.045])
+    replay_button_ax = fig.add_axes([0.18, 0.025, 0.18, 0.045])
     replay_button = Button(replay_button_ax, 'Return to live' if replaying else 'Open CSV replay...',
                            color='#e8e8e8', hovercolor='#d0d0d0')
-    record_button_ax = fig.add_axes([0.46, 0.025, 0.5, 0.045])
+    fov_button_ax = fig.add_axes([0.37, 0.025, 0.17, 0.045])
+    fov_button = Button(fov_button_ax, 'Show FOV grid',
+                        color='#e8e8e8', hovercolor='#d0d0d0')
+    record_button_ax = fig.add_axes([0.57, 0.025, 0.41, 0.045])
     record_button = Button(record_button_ax, 'Start CSV recording',
                            color='#e8e8e8', hovercolor='#d0d0d0')
     if replaying:
         record_button_ax.set_visible(False)
     recording_label = 'CSV replay' if replaying else 'not recording'
     status_message = ''
+    fov_artists = []
+    fov_visible = False
 
     def toggle_recording(_):
         nonlocal status_message
@@ -558,6 +565,130 @@ def main():
         ax_3d.set_zlim(-args.height_limit, args.height_limit)
         ax_3d.set_box_aspect((2 * args.lateral_limit, args.forward_limit, 2 * args.height_limit))
         ax_3d.view_init(elev=DEFAULT_3D_ELEVATION, azim=DEFAULT_3D_AZIMUTH)
+        ax_xy.set_xlim(-args.lateral_limit, args.lateral_limit)
+        ax_xy.set_ylim(0, args.forward_limit)
+        ax_yz.set_xlim(0, args.forward_limit)
+        ax_yz.set_ylim(-args.height_limit, args.height_limit)
+        ax_xz.set_xlim(-args.lateral_limit, args.lateral_limit)
+        ax_xz.set_ylim(-args.height_limit, args.height_limit)
+        if fov_visible:
+            draw_fov_grid()
+        fig.canvas.draw_idle()
+
+    def draw_fov_grid():
+        nonlocal fov_artists
+        for artist in fov_artists:
+            artist.remove()
+        fov_artists = []
+        if not fov_visible:
+            return
+
+        max_range = args.max_range
+        az_limit = math.radians(HORIZONTAL_FOV_DEGREES)
+        el_limit = math.radians(VERTICAL_FOV_DEGREES)
+        radial = np.linspace(0, max_range, 100)
+        azimuths = np.linspace(-az_limit, az_limit, 121)
+        elevations = np.linspace(-el_limit, el_limit, 61)
+        grid_color = '#606060'
+        x_limits = ax_3d.get_xlim()
+        y_limits = ax_3d.get_ylim()
+        z_limits = ax_3d.get_zlim()
+
+        def plot_3d_fov_line(x, y, z):
+            in_view = (
+                (x_limits[0] <= x) & (x <= x_limits[1]) &
+                (y_limits[0] <= y) & (y <= y_limits[1]) &
+                (z_limits[0] <= z) & (z <= z_limits[1])
+            )
+            fov_artists.append(ax_3d.plot(
+                np.where(in_view, x, np.nan),
+                np.where(in_view, y, np.nan),
+                np.where(in_view, z, np.nan),
+                color=grid_color, alpha=0.48, linewidth=0.8,
+            )[0])
+
+        for azimuth in np.radians(np.arange(
+                -HORIZONTAL_FOV_DEGREES, HORIZONTAL_FOV_DEGREES + 1, 15)):
+            for elevation in (-el_limit, 0.0, el_limit):
+                horizontal_range = radial * math.cos(elevation)
+                x = horizontal_range * math.sin(azimuth)
+                y = horizontal_range * math.cos(azimuth)
+                z = radial * math.sin(elevation)
+                plot_3d_fov_line(x, y, z)
+            x = radial * math.sin(azimuth)
+            y = radial * math.cos(azimuth)
+            fov_artists.append(ax_xy.plot(
+                x, y, color=grid_color, alpha=0.65, linewidth=0.8
+            )[0])
+
+        for distance in np.arange(10.0, max_range + 0.1, 10.0):
+            for elevation in (-el_limit, 0.0, el_limit):
+                x = distance * math.cos(elevation) * np.sin(azimuths)
+                y = distance * math.cos(elevation) * np.cos(azimuths)
+                z = np.full_like(azimuths, distance * math.sin(elevation))
+                plot_3d_fov_line(x, y, z)
+            x = distance * np.sin(azimuths)
+            y = distance * np.cos(azimuths)
+            fov_artists.append(ax_xy.plot(
+                x, y, color=grid_color, alpha=0.65, linewidth=0.8
+            )[0])
+
+        for elevation in np.radians(np.arange(
+                -VERTICAL_FOV_DEGREES, VERTICAL_FOV_DEGREES + 1, 5)):
+            y = radial * math.cos(elevation)
+            z = radial * math.sin(elevation)
+            fov_artists.append(ax_yz.plot(
+                y, z, color=grid_color, alpha=0.65, linewidth=0.8
+            )[0])
+        for distance in np.arange(10.0, max_range + 0.1, 10.0):
+            y = distance * np.cos(elevations)
+            z = distance * np.sin(elevations)
+            fov_artists.append(ax_yz.plot(
+                y, z, color=grid_color, alpha=0.65, linewidth=0.8
+            )[0])
+
+    def toggle_fov_grid(_):
+        nonlocal fov_visible
+        fov_visible = not fov_visible
+        fov_button.label.set_text('Hide FOV grid' if fov_visible else 'Show FOV grid')
+        draw_fov_grid()
+        fig.canvas.draw_idle()
+
+    def on_scroll(event):
+        key = str(getattr(event, 'key', '')).lower()
+        modifiers = getattr(event, 'modifiers', ()) or ()
+        control_pressed = (
+            'ctrl' in key or 'control' in key or
+            any(str(modifier).lower() in ('ctrl', 'control') for modifier in modifiers)
+        )
+        if not control_pressed or event.inaxes not in (ax_3d, ax_xy, ax_yz, ax_xz):
+            return
+        step = getattr(event, 'step', 0)
+        if not step:
+            step = 1 if event.button == 'up' else -1
+        scale = 0.8 ** abs(step) if step > 0 else 1.25 ** abs(step)
+
+        if event.inaxes is ax_3d:
+            for get_limits, set_limits in (
+                (ax_3d.get_xlim, ax_3d.set_xlim),
+                (ax_3d.get_ylim, ax_3d.set_ylim),
+                (ax_3d.get_zlim, ax_3d.set_zlim),
+            ):
+                lower, upper = get_limits()
+                set_limits(lower * scale, upper * scale)
+        else:
+            for get_limits, set_limits in (
+                (event.inaxes.get_xlim, event.inaxes.set_xlim),
+                (event.inaxes.get_ylim, event.inaxes.set_ylim),
+            ):
+                lower, upper = get_limits()
+                anchor = 0.0
+                set_limits(
+                    anchor + (lower - anchor) * scale,
+                    anchor + (upper - anchor) * scale,
+                )
+        if fov_visible:
+            draw_fov_grid()
         fig.canvas.draw_idle()
 
     def toggle_replay(_):
@@ -808,8 +939,10 @@ def main():
 
     fig.canvas.mpl_connect('close_event', on_close)
     reset_button.on_clicked(reset_3d_view)
+    fov_button.on_clicked(toggle_fov_grid)
     record_button.on_clicked(toggle_recording)
     replay_button.on_clicked(toggle_replay)
+    fig.canvas.mpl_connect('scroll_event', on_scroll)
     animation = FuncAnimation(fig, update, interval=50, blit=False, cache_frame_data=False)
     dragging_3d = False
 
