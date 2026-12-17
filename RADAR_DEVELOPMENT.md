@@ -15,7 +15,7 @@ The receiver joins one multicast group and port and identifies each sender by UD
 python live_ctlrr540_viewer.py --interface 192.168.195.5 --radar-ip 192.168.195.221 --radar-ip 192.168.195.222 --camera-index 1
 ```
 
-The camera index defaults to `0`. Install `opencv-python` in the viewer's Python environment for USB preview and video recording. Use `--no-camera` when running without OpenCV or a camera.
+Camera selection tries OpenCV indexes `1`, `0`, `2`, then `3` by default, preferring index 1 for an external camera while falling back to the laptop camera. OpenCV does not identify devices by name, so use `--camera-index N` to force an index. Close other camera apps before starting if they may hold the USB camera. Install `opencv-python` in the viewer's Python environment for preview and video recording. Use `--no-camera` to disable camera capture.
 
 Start recording in the viewer to create a named folder under `raw points`. The folder contains the per-point radar CSV, `camera.mp4` (or `camera.avi` if MP4 encoding is unavailable), and `camera_frames.csv` mapping video frame numbers to host timestamps in nanoseconds. The CSV includes source IP, capture frame, vendor radar frame ID, validity flag, and XYZ for each point.
 

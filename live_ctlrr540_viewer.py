@@ -387,13 +387,23 @@ def camera_capture_loop(camera_index, stop, recording, args, preview_queue, came
         return
 
     backend = getattr(cv2, 'CAP_DSHOW', 0) if hasattr(cv2, 'CAP_DSHOW') else 0
-    cap = cv2.VideoCapture(camera_index, backend) if backend else cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        cap.release()
-        cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        camera_status_queue.put(('error', f'Could not open camera index {camera_index}. Try --camera-index 1.'))
-        cap.release()
+    camera_indices = [camera_index] if camera_index is not None else [1, 0, 2, 3]
+    cap = None
+    selected_index = None
+    for index in camera_indices:
+        candidate = cv2.VideoCapture(index, backend) if backend else cv2.VideoCapture(index)
+        if not candidate.isOpened() and backend:
+            candidate.release()
+            candidate = cv2.VideoCapture(index)
+        if candidate.isOpened():
+            cap = candidate
+            selected_index = index
+            break
+        candidate.release()
+
+    if cap is None:
+        tried = ', '.join(str(index) for index in camera_indices)
+        camera_status_queue.put(('error', f'Could not open any camera at index {tried}. Use --camera-index N to choose one.'))
         return
 
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -405,7 +415,7 @@ def camera_capture_loop(camera_index, stop, recording, args, preview_queue, came
     recorded_dir = None
     recorded_frames = 0
     recording_failed = False
-    camera_status_queue.put(('ready', f'Camera {camera_index} connected at {fps:g} fps'))
+    camera_status_queue.put(('ready', f'Camera index {selected_index} connected at {fps:g} fps'))
 
     def close_recording():
         nonlocal video_writer, timestamp_file, timestamp_writer, recorded_dir, recorded_frames, recording_failed
@@ -501,8 +511,8 @@ def main():
                    help='Base output path; named recordings are saved in subfolders under its parent.')
     p.add_argument('--replay', type=Path, default=None,
                    help='Replay a point-cloud CSV instead of listening for live UDP data.')
-    p.add_argument('--camera-index', type=int, default=0,
-                   help='USB camera device index to preview and include in recordings (default: 0).')
+    p.add_argument('--camera-index', type=int, default=None,
+                   help='Force a camera index. By default, try indexes 1, 0, 2, then 3.')
     p.add_argument('--no-camera', action='store_true',
                    help='Disable camera preview and video recording.')
     p.add_argument('--show-incomplete', action='store_true')
