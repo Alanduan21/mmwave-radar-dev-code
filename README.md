@@ -2,6 +2,14 @@
 
 A Python tool for receiving CTLRR-540 radar point clouds over UDP, viewing live and recorded frames, and recording synchronized radar and USB camera data.
 
+## Configured radar addresses
+
+| Radar | Source IP |
+| --- | --- |
+| 1 | `192.168.195.221` |
+| 2 | `192.168.195.22` |
+| 3 | `192.168.195.23` |
+
 ## Requirements
 
 Install Python and the live viewer packages:
@@ -20,10 +28,10 @@ From this repository folder:
 python .\live_ctlrr540_viewer.py
 ```
 
-The viewer listens on multicast group `224.0.2.6`, UDP port `51277`, and accepts radar senders by default. To filter for particular radar IPs, repeat `--radar-ip`:
+The viewer listens on multicast group `224.0.2.6`, UDP port `51277`, and accepts radar senders by default. The three configured radar source IPs are listed above. To limit the viewer to those radars, pass each IP with a repeated `--radar-ip` option:
 
 ```powershell
-python .\live_ctlrr540_viewer.py --radar-ip 192.168.195.221 --radar-ip 192.168.195.222
+python .\live_ctlrr540_viewer.py --radar-ip 192.168.195.221 --radar-ip 192.168.195.22 --radar-ip 192.168.195.23
 ```
 
 If needed, set the local network interface explicitly with `--interface <computer-IP>`.
