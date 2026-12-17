@@ -4,6 +4,8 @@ WARNING: XYZ is reconstructed from vendor range/angle fields (radians).
 Raw-frame tail ID semantics remain unverified. Frames with matching point/packet
 counts but mismatched tail IDs are displayed as PROVISIONAL, never as valid.
 No vendor tracking or DBSCAN is performed.
+Multi-radar points are identified by source IP. They remain in each radar's
+local coordinate frame until a surveyed sensor pose is configured elsewhere.
 """
 import argparse
 from array import array
@@ -20,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.colors import ListedColormap
 from matplotlib.animation import FuncAnimation
 from matplotlib.widgets import Button
 
@@ -34,6 +37,8 @@ HORIZONTAL_FOV_DEGREES = 60
 VERTICAL_FOV_DEGREES = 15
 MAX_2D_DISPLAY_POINTS = 5000
 MAX_3D_DISPLAY_POINTS = 1500
+RADAR_COLORS = ('#1769aa', '#e4572e', '#28a879', '#8a63d2', '#d49b00',
+                '#00a6a6', '#bb3e8c', '#637381', '#72a841', '#cc6f00')
 CSV_COLUMNS = [
     'host_time_ns', 'source_ip', 'frame_id', 'radar_frame_id', 'frame_valid',
     'x', 'y', 'z', 'range_m', 'azimuth_deg', 'elevation_deg', 'velocity_mps',
@@ -91,7 +96,7 @@ def index_replay_csv(path, stop, cancel):
         if any(column is None for column in coord_cols):
             raise ValueError('CSV must contain X, Y, and Z coordinate columns.')
         coord_indices = tuple(columns.index(column) for column in coord_cols)
-        frame_col = find_column(('frame_id', 'frameid', 'capture_frame', 'captureframe', 'frame'))
+        frame_col = find_column(('capture_frame', 'captureframe', 'frame_id', 'frameid', 'frame'))
         timestamp_col = find_column(('host_time_ns',))
         source_col = find_column(('source_ip',))
         valid_col = find_column(('frame_valid',))
@@ -101,7 +106,7 @@ def index_replay_csv(path, stop, cancel):
         valid_index = columns.index(valid_col) if valid_col else None
 
         frames = []
-        current_frame_id = None
+        current_frame_key = None
         last_timestamp_ns = 0
         row_number = 1
         while True:
@@ -126,6 +131,8 @@ def index_replay_csv(path, stop, cancel):
                 frame_id = row[frame_index].strip() if frame_index is not None else '1'
                 if not frame_id:
                     frame_id = '1'
+                source = (row[source_index].strip()
+                          if source_index is not None and row[source_index] else 'CSV replay')
                 if timestamp_index is not None and row[timestamp_index]:
                     timestamp_ns = int(row[timestamp_index])
                 else:
@@ -137,16 +144,15 @@ def index_replay_csv(path, stop, cancel):
             except (UnicodeError, csv.Error, IndexError, ValueError) as exc:
                 raise ValueError(f'invalid CSV data on row {row_number}: {exc}') from exc
 
-            if current_frame_id != frame_id:
+            frame_key = (source, frame_id)
+            if current_frame_key != frame_key:
                 if frames:
                     frames[-1][5] = row_offset
                 timestamp_ns = max(timestamp_ns, last_timestamp_ns)
                 last_timestamp_ns = timestamp_ns
-                source = (row[source_index].strip()
-                          if source_index is not None and row[source_index] else 'CSV replay')
                 valid = valid_text in ('1', 'true', 'yes', 'valid')
                 frames.append([timestamp_ns, source, frame_id, valid, row_offset, None])
-                current_frame_id = frame_id
+                current_frame_key = frame_key
 
         if frames:
             frames[-1][5] = csv_file.tell()
@@ -282,6 +288,8 @@ def receiver(args, out_queue, stop, recording, status_queue):
                 continue
             seq, kind, payload = parsed
             src = address[0]
+            if args.radar_ip and src not in args.radar_ip:
+                continue
             if kind == 0x10:
                 if len(payload) < RAW_HEADER_MIN:
                     continue
@@ -370,12 +378,122 @@ def receiver(args, out_queue, stop, recording, status_queue):
         print('[RECEIVER] stopped', flush=True)
 
 
+def camera_capture_loop(camera_index, stop, recording, args, preview_queue, camera_status_queue):
+    """Show an optional USB camera and record a timestamp sidecar with each video frame."""
+    try:
+        import cv2
+    except ImportError:
+        camera_status_queue.put(('error', 'OpenCV is not installed; USB camera is disabled.'))
+        return
+
+    backend = getattr(cv2, 'CAP_DSHOW', 0) if hasattr(cv2, 'CAP_DSHOW') else 0
+    cap = cv2.VideoCapture(camera_index, backend) if backend else cv2.VideoCapture(camera_index)
+    if not cap.isOpened():
+        cap.release()
+        cap = cv2.VideoCapture(camera_index)
+    if not cap.isOpened():
+        camera_status_queue.put(('error', f'Could not open camera index {camera_index}. Try --camera-index 1.'))
+        cap.release()
+        return
+
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = fps if math.isfinite(fps) and fps >= 1 else 20.0
+    video_writer = None
+    timestamp_file = None
+    timestamp_writer = None
+    recorded_dir = None
+    recorded_frames = 0
+    recording_failed = False
+    camera_status_queue.put(('ready', f'Camera {camera_index} connected at {fps:g} fps'))
+
+    def close_recording():
+        nonlocal video_writer, timestamp_file, timestamp_writer, recorded_dir, recorded_frames, recording_failed
+        if video_writer is not None:
+            video_writer.release()
+            video_writer = None
+        if timestamp_file is not None:
+            timestamp_file.close()
+            timestamp_file = None
+            timestamp_writer = None
+        if recorded_dir is not None:
+            camera_status_queue.put(('saved', f'Camera video saved ({recorded_frames} frames): {recorded_dir}'))
+            recorded_dir = None
+            recorded_frames = 0
+        recording_failed = False
+
+    try:
+        while not stop.is_set():
+            ok, frame = cap.read()
+            if not ok:
+                stop.wait(0.02)
+                continue
+            host_time_ns = time.time_ns()
+            preview = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            try:
+                preview_queue.put_nowait(preview)
+            except queue.Full:
+                try:
+                    preview_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                preview_queue.put_nowait(preview)
+
+            if recording.is_set() and not recording_failed:
+                output_dir = args.csv.parent
+                if video_writer is None:
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    height, width = frame.shape[:2]
+                    video_path = output_dir / 'camera.mp4'
+                    video_writer = cv2.VideoWriter(
+                        str(video_path), cv2.VideoWriter_fourcc(*'mp4v'), fps, (width, height)
+                    )
+                    if not video_writer.isOpened():
+                        video_writer.release()
+                        video_path = output_dir / 'camera.avi'
+                        video_writer = cv2.VideoWriter(
+                            str(video_path), cv2.VideoWriter_fourcc(*'MJPG'), fps, (width, height)
+                        )
+                    if not video_writer.isOpened():
+                        video_writer.release()
+                        video_writer = None
+                        camera_status_queue.put(('error', f'Could not create camera video in {output_dir}'))
+                        recording_failed = True
+                        continue
+                    timestamp_file = (output_dir / 'camera_frames.csv').open(
+                        'w', newline='', encoding='utf-8'
+                    )
+                    timestamp_writer = csv.writer(timestamp_file)
+                    timestamp_writer.writerow(['video_frame', 'host_time_ns'])
+                    timestamp_file.flush()
+                    recorded_dir = output_dir
+                    recorded_frames = 0
+                    camera_status_queue.put(('recording', f'Camera recording to {video_path}'))
+                video_writer.write(frame)
+                timestamp_writer.writerow([recorded_frames, host_time_ns])
+                timestamp_file.flush()
+                recorded_frames += 1
+            elif not recording.is_set():
+                if video_writer is not None:
+                    close_recording()
+                else:
+                    recording_failed = False
+    except Exception as exc:
+        camera_status_queue.put(('error', f'Camera stopped: {type(exc).__name__}: {exc}'))
+    finally:
+        close_recording()
+        cap.release()
+        camera_status_queue.put(('closed', 'Camera closed'))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--interface', default='0.0.0.0',
                    help='Multicast interface IP (default: let the OS choose).')
     p.add_argument('--group', default='224.0.2.6')
     p.add_argument('--port', type=int, default=51277)
+    p.add_argument('--radar-ip', action='append', default=None,
+                   help='Accept only this radar source IP; repeat for multiple radars. Default discovers all sources.')
     p.add_argument('--point-stride', type=int, default=72)
     p.add_argument('--max-range', type=float, default=50.0)
     p.add_argument('--history-ms', type=int, default=250)
@@ -383,6 +501,10 @@ def main():
                    help='Base output path; named recordings are saved in subfolders under its parent.')
     p.add_argument('--replay', type=Path, default=None,
                    help='Replay a point-cloud CSV instead of listening for live UDP data.')
+    p.add_argument('--camera-index', type=int, default=0,
+                   help='USB camera device index to preview and include in recordings (default: 0).')
+    p.add_argument('--no-camera', action='store_true',
+                   help='Disable camera preview and video recording.')
     p.add_argument('--show-incomplete', action='store_true')
     p.add_argument('--allow-tail-mismatch', action=argparse.BooleanOptionalAction, default=True,
                    help='PROVISIONAL: display frames with matching counts but mismatched tail ID')
@@ -399,6 +521,19 @@ def main():
     receiver_stop = threading.Event()
     recording = threading.Event()
     status_queue = queue.Queue()
+    camera_status_queue = queue.Queue()
+    camera_preview_queue = queue.Queue(maxsize=1)
+    camera_stop = threading.Event()
+    camera_worker = None
+    camera_enabled = not args.no_camera and args.replay is None
+    if camera_enabled:
+        camera_worker = threading.Thread(
+            target=camera_capture_loop,
+            args=(args.camera_index, camera_stop, recording, args,
+                  camera_preview_queue, camera_status_queue),
+            daemon=True,
+        )
+        camera_worker.start()
     replaying = args.replay is not None
     display_lateral_limit = max(args.lateral_limit, args.max_range) if replaying else args.lateral_limit
     display_forward_limit = max(args.forward_limit, args.max_range) if replaying else args.forward_limit
@@ -436,20 +571,32 @@ def main():
     replay_elapsed = 0.0
     replay_started = time.monotonic()
     replay_base_ns = 0
+    radar_color_indices = {}
 
     fig = plt.figure(figsize=(17, 10))
     fig.patch.set_facecolor('white')
-    grid = fig.add_gridspec(3, 2, width_ratios=(2.4, 1))
-    ax_3d = fig.add_subplot(grid[:, 0], projection='3d')
-    ax_xy = fig.add_subplot(grid[0, 1])
+    grid = fig.add_gridspec(2, 3, width_ratios=(1.15, 1.15, 0.85), height_ratios=(1.2, 1))
+    ax_3d = fig.add_subplot(grid[0, :2], projection='3d')
+    ax_camera = fig.add_subplot(grid[0, 2])
+    ax_xy = fig.add_subplot(grid[1, 0])
     ax_yz = fig.add_subplot(grid[1, 1])
-    ax_xz = fig.add_subplot(grid[2, 1])
-    fig.subplots_adjust(left=0.05, right=0.97, top=0.92, bottom=0.1, wspace=0.28, hspace=0.38)
-    sc_xy = ax_xy.scatter([], [], s=12, c=[], cmap='viridis', vmin=-args.height_limit, vmax=args.height_limit)
-    sc_yz = ax_yz.scatter([], [], s=12, color='#3167A0')
-    sc_xz = ax_xz.scatter([], [], s=12, color='#3167A0')
-    sc_3d = ax_3d.scatter([], [], [], s=6, c=np.empty(0), cmap='viridis',
-                          vmin=-args.height_limit, vmax=args.height_limit)
+    ax_xz = fig.add_subplot(grid[1, 2])
+    fig.subplots_adjust(left=0.045, right=0.98, top=0.91, bottom=0.1, wspace=0.35, hspace=0.34)
+    radar_cmap = ListedColormap(RADAR_COLORS)
+    sc_xy = ax_xy.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
+    sc_yz = ax_yz.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
+    sc_xz = ax_xz.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
+    sc_3d = ax_3d.scatter([], [], [], s=6, c=np.empty(0), cmap=radar_cmap, vmin=-0.5, vmax=9.5)
+    camera_image = None
+    camera_placeholder = ax_camera.text(
+        0.5, 0.5, 'Camera disabled during replay' if args.replay else ('Camera disabled' if args.no_camera else 'Opening USB camera...'),
+        ha='center', va='center', transform=ax_camera.transAxes, color='#555555',
+    )
+    camera_status = 'disabled' if not camera_enabled else 'connecting'
+    ax_camera.set_title('USB camera', color='#111111')
+    ax_camera.set_facecolor('#161b20')
+    ax_camera.set_xticks([])
+    ax_camera.set_yticks([])
     ax_3d.set(title='3D point cloud', xlabel='X lateral (m)',
               ylabel='Y forward (m)', zlabel='Z vertical (m)',
               xlim=(-display_lateral_limit, display_lateral_limit),
@@ -479,7 +626,7 @@ def main():
         initial_status = (f'CSV replay | {replay_path.name} | '
                           'Space: pause/resume | Left/Right: step | +/-: speed')
     else:
-        initial_status = f'CTLRR-540 raw | waiting for frames | CSV: {args.csv}'
+        initial_status = f'CTLRR-540 raw | waiting for frames | source IPs: auto | CSV: {args.csv}'
     status = fig.suptitle(initial_status, color='#111111')
     reset_button_ax = fig.add_axes([0.02, 0.025, 0.15, 0.045])
     reset_button = Button(reset_button_ax, 'Reset 3D view',
@@ -491,7 +638,8 @@ def main():
     fov_button = Button(fov_button_ax, 'Show FOV grid',
                         color='#e8e8e8', hovercolor='#d0d0d0')
     record_button_ax = fig.add_axes([0.57, 0.025, 0.41, 0.045])
-    record_button = Button(record_button_ax, 'Start CSV recording',
+    record_start_label = 'Start CSV recording' if not camera_enabled else 'Start CSV + camera recording'
+    record_button = Button(record_button_ax, record_start_label,
                            color='#e8e8e8', hovercolor='#d0d0d0')
     if replaying:
         record_button_ax.set_visible(False)
@@ -504,7 +652,7 @@ def main():
         nonlocal status_message
         if recording.is_set():
             recording.clear()
-            record_button.label.set_text('Start CSV recording')
+            record_button.label.set_text(record_start_label)
             return
 
         try:
@@ -737,7 +885,7 @@ def main():
             start_live_receiver()
             reset_3d_view(None)
             recording_label = 'not recording'
-            record_button.label.set_text('Start CSV recording')
+            record_button.label.set_text(record_start_label)
             record_button_ax.set_visible(True)
             replay_button.label.set_text('Open CSV replay...')
             status_message = ''
@@ -818,7 +966,7 @@ def main():
         fig.canvas.draw_idle()
 
     def update(_):
-        nonlocal sc_3d, recording_label
+        nonlocal sc_3d, recording_label, camera_image, camera_status
         nonlocal replay_index, replay_last_index, replay_elapsed, replay_playing
         nonlocal replay_frames, replay_ready, replay_loading, replay_error
         nonlocal replay_base_ns, replay_pending, replay_started
@@ -832,10 +980,41 @@ def main():
                 record_button.label.set_text('Stop recording')
             elif state == 'stopped':
                 recording_label = 'not recording'
-                record_button.label.set_text('Start CSV recording')
+                record_button.label.set_text(record_start_label)
             else:
                 recording_label = f'CSV error: {message}'
-                record_button.label.set_text('Start CSV recording')
+                record_button.label.set_text(record_start_label)
+        while True:
+            try:
+                camera_state, camera_message = camera_status_queue.get_nowait()
+            except queue.Empty:
+                break
+            if camera_state in ('ready', 'recording', 'saved'):
+                camera_status = 'recording' if camera_state == 'recording' else 'connected'
+                if camera_state == 'saved':
+                    print(f'[CAMERA] {camera_message}', flush=True)
+            elif camera_state == 'error':
+                camera_status = 'unavailable'
+                camera_placeholder.set_text(camera_message)
+                print(f'[CAMERA ERROR] {camera_message}', flush=True)
+            elif camera_state == 'closed':
+                if camera_status != 'unavailable':
+                    camera_status = 'closed'
+        latest_camera_frame = None
+        while True:
+            try:
+                latest_camera_frame = camera_preview_queue.get_nowait()
+            except queue.Empty:
+                break
+        if latest_camera_frame is not None:
+            if camera_image is None:
+                camera_image = ax_camera.imshow(latest_camera_frame)
+                camera_placeholder.set_visible(False)
+            else:
+                camera_image.set_data(latest_camera_frame)
+            ax_camera.set_title(f'USB camera · {camera_status}', color='#111111')
+        elif camera_status == 'unavailable':
+            ax_camera.set_title('USB camera · unavailable', color='#111111')
         now = time.monotonic()
         if not replaying:
             while True:
@@ -889,24 +1068,44 @@ def main():
             replay_point_frames = [frame_points for _, _, _, frame_points, _ in history]
             arr = (np.concatenate(replay_point_frames, axis=0)
                    if replay_point_frames else np.empty((0, 3)))
+        point_sources = [source for _, source, _, frame_points, _ in history
+                         for _ in range(len(frame_points))]
+        source_indices = np.empty(0, dtype=int)
+        if point_sources:
+            for source in point_sources:
+                if source not in radar_color_indices:
+                    radar_color_indices[source] = len(radar_color_indices) % len(RADAR_COLORS)
+            source_indices = np.fromiter(
+                (radar_color_indices[source] for source in point_sources),
+                dtype=int,
+                count=len(point_sources),
+            )
         point_count = len(arr)
         if point_count:
             if len(arr) > MAX_2D_DISPLAY_POINTS:
-                indices = np.linspace(0, len(arr) - 1, MAX_2D_DISPLAY_POINTS, dtype=int)
-                display_arr = arr[indices]
+                display_indices = np.linspace(0, len(arr) - 1, MAX_2D_DISPLAY_POINTS, dtype=int)
+                display_arr = arr[display_indices]
+                display_colors = source_indices[display_indices]
             else:
                 display_arr = arr
+                display_colors = source_indices
             if len(display_arr) > MAX_3D_DISPLAY_POINTS:
-                indices = np.linspace(0, len(display_arr) - 1, MAX_3D_DISPLAY_POINTS, dtype=int)
-                plot_arr = display_arr[indices]
+                plot_indices = np.linspace(0, len(display_arr) - 1, MAX_3D_DISPLAY_POINTS, dtype=int)
+                plot_arr = display_arr[plot_indices]
+                plot_colors = display_colors[plot_indices]
             else:
                 plot_arr = display_arr
+                plot_colors = display_colors
             sc_3d._offsets3d = (plot_arr[:, 0], plot_arr[:, 1], plot_arr[:, 2])
-            sc_3d.set_array(plot_arr[:, 2])
+            sc_3d.set_array(plot_colors)
             sc_xy.set_offsets(display_arr[:, [0, 1]])
             sc_yz.set_offsets(display_arr[:, [1, 2]])
             sc_xz.set_offsets(display_arr[:, [0, 2]])
-            sc_xy.set_array(display_arr[:, 2])
+            for scatter in (sc_xy, sc_yz, sc_xz, sc_3d):
+                scatter.set_clim(-0.5, len(RADAR_COLORS) - 0.5)
+            sc_xy.set_array(display_colors)
+            sc_yz.set_array(display_colors)
+            sc_xz.set_array(display_colors)
         else:
             empty = np.empty((0, 2))
             empty_1d = np.empty(0)
@@ -914,7 +1113,13 @@ def main():
             sc_3d.set_array(empty_1d)
             for sc in (sc_xy, sc_yz, sc_xz):
                 sc.set_offsets(empty)
-            sc_xy.set_array(np.array([]))
+                sc.set_array(empty_1d)
+        active_sources = list(dict.fromkeys(point_sources))
+        source_legend = ', '.join(
+            f'R{radar_color_indices[source] + 1}={source}' for source in active_sources
+        ) or 'no radar source'
+        source_note = ('MULTI-RADAR OVERLAY, SENSOR-LOCAL COORDINATES (not pose-registered)'
+                       if len(active_sources) > 1 else f'Source {source_legend}')
         if replaying:
             if replay_error:
                 status.set_text(f'REPLAY ERROR | {replay_error}')
@@ -928,7 +1133,7 @@ def main():
                 status.set_text(
                     f'REPLAY | frame {replay_last_index + 1}/{len(replay_frames)} '
                     f'({latest[2]}) | {point_count} points | {playback_state} at {replay_speed:g}x '
-                    '| Space pause/resume | Left/Right step | +/- speed'
+                    f'| {source_note} | Space pause/resume | Left/Right step | +/- speed'
                 )
             elif replay_ready:
                 status.set_text(f'REPLAY | ready: {replay_path.name}')
@@ -937,17 +1142,21 @@ def main():
         elif history:
             latest = history[-1]
             status.set_text(f'CTLRR-540 raw | frame {latest[2]} | {point_count} points | '
-                            f'{args.history_ms} ms accumulation | valid={latest[4]} | {recording_label}')
+                            f'{args.history_ms} ms accumulation | valid={latest[4]} | {source_note} | {recording_label}')
         else:
             status.set_text(f'CTLRR-540 raw | waiting for frames | {recording_label}')
         if status_message:
             status.set_text(f'{status.get_text()} | {status_message}')
-        return [sc_xy, sc_yz, sc_xz, sc_3d, status]
+        artists = [sc_xy, sc_yz, sc_xz, sc_3d, status]
+        if camera_image is not None:
+            artists.append(camera_image)
+        return artists
 
     def on_close(_):
         stop.set()
         receiver_stop.set()
         replay_cancel.set()
+        camera_stop.set()
 
     fig.canvas.mpl_connect('close_event', on_close)
     reset_button.on_clicked(reset_3d_view)
@@ -1043,11 +1252,14 @@ def main():
         stop.set()
         receiver_stop.set()
         replay_cancel.set()
+        camera_stop.set()
         plt.close(fig)
         if worker is not None:
             worker.join(timeout=2)
         if replay_worker is not None:
             replay_worker.join(timeout=2)
+        if camera_worker is not None:
+            camera_worker.join(timeout=2)
         del animation
 
 
