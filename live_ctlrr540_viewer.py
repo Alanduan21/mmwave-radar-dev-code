@@ -503,7 +503,8 @@ def main():
     p.add_argument('--group', default='224.0.2.6')
     p.add_argument('--port', type=int, default=51277)
     p.add_argument('--radar-ip', action='append', default=None,
-                   help='Accept only this radar source IP; repeat for multiple radars. Default discovers all sources.')
+                   help=('Accept only this radar source IP; repeat for multiple radars. Known IPs: '
+                         '192.168.195.221, 192.168.195.22, 192.168.195.23. Default discovers all sources.'))
     p.add_argument('--point-stride', type=int, default=72)
     p.add_argument('--max-range', type=float, default=50.0)
     p.add_argument('--history-ms', type=int, default=250)

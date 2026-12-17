@@ -9,10 +9,10 @@ The recording/replay branch is the common base, so the existing named CSV record
 
 ## Live multi-radar and camera
 
-The receiver joins one multicast group and port and identifies each sender by UDP source IP. If all radars publish to the same multicast group and port, the viewer can receive them together. Without `--radar-ip`, it accepts every sender and assigns a display color. Use `--radar-ip` more than once to filter the sources, for example:
+The receiver joins one multicast group and port and identifies each sender by UDP source IP. If all radars publish to the same multicast group and port, the viewer can receive them together. Without `--radar-ip`, it accepts every sender and assigns a display color. The configured radars are `192.168.195.221`, `192.168.195.22`, and `192.168.195.23`. Use `--radar-ip` more than once to filter to these sources, for example:
 
 ```powershell
-python live_ctlrr540_viewer.py --interface 192.168.195.5 --radar-ip 192.168.195.221 --radar-ip 192.168.195.222 --camera-index 1
+python live_ctlrr540_viewer.py --interface 192.168.195.5 --radar-ip 192.168.195.221 --radar-ip 192.168.195.22 --radar-ip 192.168.195.23 --camera-index 1
 ```
 
 Camera selection tries OpenCV indexes `1`, `0`, `2`, then `3` by default, preferring index 1 for an external camera while falling back to the laptop camera. OpenCV does not identify devices by name, so use `--camera-index N` to force an index. Close other camera apps before starting if they may hold the USB camera. Install `opencv-python` in the viewer's Python environment for preview and video recording. Use `--no-camera` to disable camera capture.
