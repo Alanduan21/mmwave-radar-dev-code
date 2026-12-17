@@ -2,13 +2,18 @@
 
 This branch is `feature/dbscan-offline`, based on `dev/import_recording`. It keeps the DBSCAN experiments separate from `feature/multiradar-camera`, where live recording, replay, multi-radar intake, and USB camera recording are developed.
 
+Configured radar source IPs:
+
+- Radar 1: `192.168.195.221`
+- Radar 2: `192.168.195.22`
+- Radar 3: `192.168.195.23`
 Run the detector against one of the saved raw point CSV recordings:
 
 ```powershell
 python dbscan_radar.py --input "C:\path\to\raw_points_live.csv" --eps 0.6 --min-samples 3 --dimensions xy
 ```
 
-The script processes each source IP and frame independently. It writes `labeled_points.csv`, `clusters.csv`, and an XY plot into `dbscan_output`. Add `--dimensions xyz` to include height in the DBSCAN distance metric. Use `--source 192.168.195.221` to analyze one radar at a time.
+The script processes each source IP and frame independently. It writes `labeled_points.csv`, `clusters.csv`, and an XY plot into `dbscan_output`. Add `--dimensions xyz` to include height in the DBSCAN distance metric. Use `--source 192.168.195.221`, `--source 192.168.195.22`, or `--source 192.168.195.23` to analyze one radar at a time.
 
 `frame_valid=0` rows are retained for exploratory analysis and reported in a warning. `--valid-only` excludes them if the recording has frames validated by the receiver. Do not combine different radar sources in clustering until their sensor poses have been measured and transformed into a shared coordinate frame.
 

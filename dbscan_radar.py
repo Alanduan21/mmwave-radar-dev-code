@@ -41,7 +41,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("dbscan_output"))
     parser.add_argument("--frame-col", default=None)
     parser.add_argument("--source-col", default=None)
-    parser.add_argument("--source", default=None, help="Process only this source IP/sensor ID.")
+    parser.add_argument("--source", default=None, help="Process one source IP; configured radars: 192.168.195.221, 192.168.195.22, 192.168.195.23.")
     parser.add_argument("--single-frame", action="store_true",
                         help="Treat rows without frame IDs as a single snapshot.")
     parser.add_argument("--eps", type=float, default=0.6,
