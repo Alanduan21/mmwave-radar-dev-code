@@ -1,0 +1,22 @@
+{
+  "description": "Illustrative two-radar layout matching the coverage sketch. Replace poses and vessel dimensions with measured installation values before using spatial measurements.",
+  "poses_calibrated": false,
+  "vessel_length_m": 10.5,
+  "vessel_beam_m": 3.0,
+  "coverage_range_m": 40.0,
+  "default_fov_deg": 120.0,
+  "radars": {
+    "192.168.195.221": {
+      "x_m": -1.5,
+      "y_m": 0.0,
+      "z_m": 0.0,
+      "yaw_deg": 90.0
+    },
+    "192.168.195.22": {
+      "x_m": 1.5,
+      "y_m": 0.0,
+      "z_m": 0.0,
+      "yaw_deg": -90.0
+    }
+  }
+}

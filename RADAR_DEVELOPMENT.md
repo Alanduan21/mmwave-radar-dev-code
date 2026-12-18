@@ -21,7 +21,15 @@ Start recording in the viewer to create a named folder under `raw points`. The f
 
 CSV replay continues to animate the radar frames. The saved camera clip is not shown during replay yet; use `camera_frames.csv` to align it with the radar timestamps.
 
-Multiple radars are overlaid with distinct colors for inspection, but their coordinates are still sensor-local. The viewer does not combine them into a shared vessel frame; that requires measured radar poses and coordinate transforms. The source IP stays on every recorded point so offline processing can keep sensors separate.
+Multiple radars are shown in distinct colors. For configured sources, live and replay points are transformed into a vessel frame using radar_layout.json; the default poses are illustrative until replaced with measured positions and headings. Unconfigured sources remain in local coordinates and are flagged in the viewer. The source IP stays on every recorded point, and CSV coordinates remain in each radar's local frame.
+
+## Vessel-centred radar layout
+
+The top XY plot transforms points from each configured sensor pose into one vessel frame and draws a 120-degree coverage sector for each configured radar. The default radar_layout.json is illustrative: Radar 1 is shown on the port side facing outward, and Radar 2 on the starboard side facing outward. These positions and headings are not surveyed installation data.
+
+Edit radar_layout.json with each radar's measured x_m, y_m, z_m, and yaw_deg. Yaw is in degrees; positive yaw rotates the radar's local forward (+Y) direction toward negative X. Set the vessel length and beam to the actual platform. The saved CSV remains in each radar's local coordinates; the viewer applies the layout on both live display and replay. A source without a configured pose is shown untransformed and reported in the status line. Set poses_calibrated to true only after entering measured poses.
+
+Two 120-degree sectors do not guarantee 360-degree coverage. The plot shows sector overlap and uncovered angles for the configured poses. The 3D and side views also use the vessel-frame transforms.
 
 ## Offline DBSCAN before live integration
 

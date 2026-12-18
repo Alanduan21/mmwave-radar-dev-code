@@ -4,12 +4,14 @@ WARNING: XYZ is reconstructed from vendor range/angle fields (radians).
 Raw-frame tail ID semantics remain unverified. Frames with matching point/packet
 counts but mismatched tail IDs are displayed as PROVISIONAL, never as valid.
 No vendor tracking or DBSCAN is performed.
-Multi-radar points are identified by source IP. They remain in each radar's
-local coordinate frame until a surveyed sensor pose is configured elsewhere.
+Multi-radar points are identified by source IP and transformed into a vessel
+frame using radar_layout.json when a pose is configured. Default poses are
+illustrative, not surveyed installation data; unconfigured sources remain local.
 """
 import argparse
 from array import array
 import csv
+import json
 import math
 import queue
 import re
@@ -25,6 +27,7 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 from matplotlib.animation import FuncAnimation
 from matplotlib.widgets import Button
+from matplotlib.patches import Polygon, Wedge
 
 MAGIC = 0x4354
 ENVELOPE = struct.Struct('<HIHH')
@@ -44,6 +47,64 @@ CSV_COLUMNS = [
     'x', 'y', 'z', 'range_m', 'azimuth_deg', 'elevation_deg', 'velocity_mps',
     'snr', 'rcs', 'using',
 ]
+
+
+def load_radar_layout(path):
+    with path.open("r", encoding="utf-8") as layout_file:
+        layout = json.load(layout_file)
+    if not isinstance(layout, dict) or not isinstance(layout.get("radars"), dict):
+        raise ValueError("layout must contain a 'radars' object")
+
+    default_fov = float(layout.get("default_fov_deg", 120.0))
+    if not math.isfinite(default_fov) or not 0 < default_fov <= 360:
+        raise ValueError("default_fov_deg must be in (0, 360]")
+
+    for key, default in (
+        ("vessel_length_m", 10.5),
+        ("vessel_beam_m", 3.0),
+        ("coverage_range_m", 40.0),
+    ):
+        value = float(layout.get(key, default))
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{key} must be a positive finite number")
+        layout[key] = value
+
+    poses = {}
+    for source_ip, values in layout["radars"].items():
+        if not isinstance(values, dict):
+            raise ValueError(f"pose for {source_ip} must be an object")
+        pose = {
+            "x_m": float(values["x_m"]),
+            "y_m": float(values["y_m"]),
+            "z_m": float(values.get("z_m", 0.0)),
+            "yaw_deg": float(values["yaw_deg"]),
+            "fov_deg": float(values.get("fov_deg", default_fov)),
+        }
+        if not all(math.isfinite(value) for value in pose.values()):
+            raise ValueError(f"pose for {source_ip} contains a non-finite value")
+        if not 0 < pose["fov_deg"] <= 360:
+            raise ValueError(f"fov_deg for {source_ip} must be in (0, 360]")
+        poses[str(source_ip)] = pose
+
+    layout["poses_calibrated"] = layout.get("poses_calibrated") is True
+    return layout, poses
+
+
+def transform_points_to_vessel(points, pose):
+    points = np.asarray(points, dtype=float)
+    if pose is None or points.size == 0:
+        return points
+
+    transformed = points.copy()
+    yaw = math.radians(pose["yaw_deg"])
+    cosine = math.cos(yaw)
+    sine = math.sin(yaw)
+    local_x = points[:, 0]
+    local_y = points[:, 1]
+    transformed[:, 0] = pose["x_m"] + cosine * local_x - sine * local_y
+    transformed[:, 1] = pose["y_m"] + sine * local_x + cosine * local_y
+    transformed[:, 2] = pose["z_m"] + points[:, 2]
+    return transformed
 
 
 def parse_envelope(packet):
@@ -505,6 +566,8 @@ def main():
     p.add_argument('--radar-ip', action='append', default=None,
                    help=('Accept only this radar source IP; repeat for multiple radars. Known IPs: '
                          '192.168.195.221, 192.168.195.22, 192.168.195.23. Default discovers all sources.'))
+    p.add_argument('--layout', type=Path, default=Path(__file__).with_name('radar_layout.json'),
+                   help='JSON vessel-frame radar poses and coverage angles.')
     p.add_argument('--point-stride', type=int, default=72)
     p.add_argument('--max-range', type=float, default=50.0)
     p.add_argument('--history-ms', type=int, default=250)
@@ -523,6 +586,10 @@ def main():
     p.add_argument('--forward-limit', type=float, default=40.0)
     p.add_argument('--height-limit', type=float, default=20.0)
     args = p.parse_args()
+    try:
+        radar_layout, radar_poses = load_radar_layout(args.layout)
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+        p.error(f'Could not load radar layout {args.layout}: {exc}')
     if args.csv is None:
         args.csv = (Path(__file__).resolve().parent / 'raw points' /
                     f'raw_points_live_{time.strftime("%Y%m%d_%H%M%S")}.csv')
@@ -582,7 +649,10 @@ def main():
     replay_elapsed = 0.0
     replay_started = time.monotonic()
     replay_base_ns = 0
-    radar_color_indices = {}
+    radar_color_indices = {
+        source: index % len(RADAR_COLORS)
+        for index, source in enumerate(radar_poses)
+    }
 
     fig = plt.figure(figsize=(17, 10))
     fig.patch.set_facecolor('white')
@@ -595,6 +665,7 @@ def main():
     fig.subplots_adjust(left=0.045, right=0.98, top=0.91, bottom=0.1, wspace=0.35, hspace=0.34)
     radar_cmap = ListedColormap(RADAR_COLORS)
     sc_xy = ax_xy.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
+    sc_xy.set_zorder(4)
     sc_yz = ax_yz.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
     sc_xz = ax_xz.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
     sc_3d = ax_3d.scatter([], [], [], s=6, c=np.empty(0), cmap=radar_cmap, vmin=-0.5, vmax=9.5)
@@ -611,13 +682,15 @@ def main():
     ax_3d.set(title='3D point cloud', xlabel='X lateral (m)',
               ylabel='Y forward (m)', zlabel='Z vertical (m)',
               xlim=(-display_lateral_limit, display_lateral_limit),
-              ylim=(0, display_forward_limit), zlim=(-args.height_limit, args.height_limit))
-    ax_3d.set_box_aspect((2 * display_lateral_limit, display_forward_limit, 2 * args.height_limit))
+              ylim=(-display_forward_limit, display_forward_limit), zlim=(-args.height_limit, args.height_limit))
+    ax_3d.set_box_aspect((2 * display_lateral_limit, 2 * display_forward_limit, 2 * args.height_limit))
     ax_3d.view_init(elev=DEFAULT_3D_ELEVATION, azim=DEFAULT_3D_AZIMUTH)
-    ax_xy.set(title='XY - top', xlabel='X lateral (m)', ylabel='Y forward (m)',
-              xlim=(-display_lateral_limit, display_lateral_limit), ylim=(0, display_forward_limit))
+    ax_xy.set(title='Vessel-centred coverage - XY', xlabel='X lateral (m)', ylabel='Y forward (m)',
+              xlim=(-display_lateral_limit, display_lateral_limit),
+              ylim=(-display_forward_limit, display_forward_limit))
+    ax_xy.set_aspect('equal', adjustable='box')
     ax_yz.set(title='YZ - side', xlabel='Y forward (m)', ylabel='Z vertical (m)',
-              xlim=(0, display_forward_limit), ylim=(-args.height_limit, args.height_limit))
+              xlim=(-display_forward_limit, display_forward_limit), ylim=(-args.height_limit, args.height_limit))
     ax_xz.set(title='XZ - front', xlabel='X lateral (m)', ylabel='Z vertical (m)',
               xlim=(-display_lateral_limit, display_lateral_limit), ylim=(-args.height_limit, args.height_limit))
     for ax in (ax_3d, ax_xy, ax_yz, ax_xz):
@@ -631,8 +704,61 @@ def main():
         axis.set_pane_color((1.0, 1.0, 1.0, 1.0))
     ax_3d.zaxis.label.set_color('#222222')
     ax_3d.zaxis.set_tick_params(colors='#222222')
-    ax_xy.scatter([0], [0], marker='^', s=65, c='black', zorder=5)
-    ax_3d.scatter([0], [0], [0], marker='^', s=65, c='black')
+    coverage_range = min(
+        float(radar_layout.get("coverage_range_m", args.max_range)),
+        display_lateral_limit,
+        display_forward_limit,
+    )
+    vessel_length = float(radar_layout.get("vessel_length_m", 10.5))
+    vessel_beam = float(radar_layout.get("vessel_beam_m", 3.0))
+    for source, pose in radar_poses.items():
+        color_index = radar_color_indices[source]
+        color = RADAR_COLORS[color_index]
+        heading_deg = 90.0 + pose["yaw_deg"]
+        half_fov = pose["fov_deg"] / 2.0
+        ax_xy.add_patch(Wedge(
+            (pose["x_m"], pose["y_m"]),
+            coverage_range,
+            heading_deg - half_fov,
+            heading_deg + half_fov,
+            facecolor=color,
+            edgecolor=color,
+            linewidth=1.2,
+            alpha=0.14,
+            zorder=0.8,
+        ))
+        ax_xy.scatter(
+            [pose["x_m"]], [pose["y_m"]], marker="o", s=58,
+            c=[color], edgecolors="white", linewidths=1.1, zorder=6,
+        )
+        ax_xy.annotate(
+            f"R{color_index + 1}",
+            (pose["x_m"], pose["y_m"]),
+            xytext=(7, 6), textcoords="offset points",
+            color=color, fontsize=9, fontweight="bold", zorder=7,
+        )
+
+    hull = Polygon(
+        [
+            (-vessel_beam / 2, -vessel_length * 0.42),
+            (vessel_beam / 2, -vessel_length * 0.42),
+            (vessel_beam * 0.38, vessel_length * 0.32),
+            (0.0, vessel_length * 0.5),
+            (-vessel_beam * 0.38, vessel_length * 0.32),
+        ],
+        closed=True,
+        facecolor="#dbe5ed",
+        edgecolor="#50687a",
+        linewidth=1.5,
+        zorder=3,
+    )
+    ax_xy.add_patch(hull)
+    ax_xy.text(
+        0.0, 0.0, "VESSEL",
+        ha="center", va="center", fontsize=8, color="#334b5c",
+        fontweight="bold", zorder=7,
+    )
+    ax_3d.scatter([0], [0], [0], marker="^", s=65, c="black")
     if replaying:
         initial_status = (f'CSV replay | {replay_path.name} | '
                           'Space: pause/resume | Left/Right: step | +/-: speed')
@@ -1072,13 +1198,19 @@ def main():
             cutoff = now - args.history_ms / 1000.0
             while history and history[0][0] < cutoff:
                 history.popleft()
-        if not replaying:
-            points = [pt for _, _, _, frame_points, _ in history for pt in frame_points]
-            arr = np.asarray(points, dtype=float) if points else np.empty((0, 10))
-        else:
-            replay_point_frames = [frame_points for _, _, _, frame_points, _ in history]
-            arr = (np.concatenate(replay_point_frames, axis=0)
-                   if replay_point_frames else np.empty((0, 3)))
+        transformed_frames = []
+        for _, source, _, frame_points, _ in history:
+            block = np.asarray(frame_points, dtype=float)
+            if block.size == 0:
+                continue
+            if block.ndim == 1:
+                block = block.reshape(1, -1)
+            transformed_frames.append(
+                transform_points_to_vessel(block, radar_poses.get(source))
+            )
+        empty_columns = 3 if replaying else 10
+        arr = (np.concatenate(transformed_frames, axis=0)
+               if transformed_frames else np.empty((0, empty_columns)))
         point_sources = [source for _, source, _, frame_points, _ in history
                          for _ in range(len(frame_points))]
         source_indices = np.empty(0, dtype=int)
@@ -1129,8 +1261,20 @@ def main():
         source_legend = ', '.join(
             f'R{radar_color_indices[source] + 1}={source}' for source in active_sources
         ) or 'no radar source'
-        source_note = ('MULTI-RADAR OVERLAY, SENSOR-LOCAL COORDINATES (not pose-registered)'
-                       if len(active_sources) > 1 else f'Source {source_legend}')
+        unconfigured_sources = [source for source in active_sources if source not in radar_poses]
+        if unconfigured_sources:
+            source_note = (
+                "POSE REQUIRED (untransformed): " + ", ".join(unconfigured_sources)
+            )
+        elif active_sources:
+            pose_state = (
+                "CALIBRATED VESSEL FRAME"
+                if radar_layout["poses_calibrated"]
+                else "ILLUSTRATIVE VESSEL FRAME - calibrate radar_layout.json"
+            )
+            source_note = f"{pose_state} | {source_legend}"
+        else:
+            source_note = "waiting for radar sources"
         if replaying:
             if replay_error:
                 status.set_text(f'REPLAY ERROR | {replay_error}')
