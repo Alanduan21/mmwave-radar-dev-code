@@ -107,6 +107,27 @@ def transform_points_to_vessel(points, pose):
     return transformed
 
 
+def nearest_point_on_polygon_boundary(point, vertices):
+    point = np.asarray(point, dtype=float)
+    starts = vertices
+    ends = np.roll(vertices, -1, axis=0)
+    segments = ends - starts
+    lengths_squared = np.einsum("ij,ij->i", segments, segments)
+    safe_lengths = np.where(lengths_squared > 0, lengths_squared, 1.0)
+    offsets = point - starts
+    fractions = np.clip(
+        np.einsum("ij,ij->i", offsets, segments) / safe_lengths,
+        0.0,
+        1.0,
+    )
+    candidates = starts + fractions[:, None] * segments
+    distances_squared = np.einsum(
+        "ij,ij->i", candidates - point, candidates - point
+    )
+    closest = candidates[int(np.argmin(distances_squared))]
+    return float(closest[0]), float(closest[1])
+
+
 def parse_envelope(packet):
     if len(packet) < ENVELOPE.size:
         return None
@@ -654,21 +675,21 @@ def main():
         for index, source in enumerate(radar_poses)
     }
 
-    fig = plt.figure(figsize=(17, 10))
+    fig = plt.figure(figsize=(20, 12))
     fig.patch.set_facecolor('white')
-    grid = fig.add_gridspec(2, 3, width_ratios=(1.15, 1.15, 0.85), height_ratios=(1.2, 1))
+    grid = fig.add_gridspec(2, 3, width_ratios=(1.45, 1.45, 0.65), height_ratios=(1.65, 1.0))
     ax_3d = fig.add_subplot(grid[0, :2], projection='3d')
     ax_camera = fig.add_subplot(grid[0, 2])
     ax_xy = fig.add_subplot(grid[1, 0])
     ax_yz = fig.add_subplot(grid[1, 1])
     ax_xz = fig.add_subplot(grid[1, 2])
-    fig.subplots_adjust(left=0.045, right=0.98, top=0.91, bottom=0.1, wspace=0.35, hspace=0.34)
+    fig.subplots_adjust(left=0.035, right=0.985, top=0.92, bottom=0.105, wspace=0.28, hspace=0.32)
     radar_cmap = ListedColormap(RADAR_COLORS)
     sc_xy = ax_xy.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
     sc_xy.set_zorder(4)
     sc_yz = ax_yz.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
     sc_xz = ax_xz.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
-    sc_3d = ax_3d.scatter([], [], [], s=6, c=np.empty(0), cmap=radar_cmap, vmin=-0.5, vmax=9.5)
+    sc_3d = ax_3d.scatter([], [], [], s=12, c=np.empty(0), cmap=radar_cmap, vmin=-0.5, vmax=9.5)
     camera_image = None
     camera_placeholder = ax_camera.text(
         0.5, 0.5, 'Camera disabled during replay' if args.replay else ('Camera disabled' if args.no_camera else 'Opening USB camera...'),
@@ -711,12 +732,15 @@ def main():
     )
     vessel_length = float(radar_layout.get("vessel_length_m", 10.5))
     vessel_beam = float(radar_layout.get("vessel_beam_m", 3.0))
+    radar_wedge_artists = {}
+    radar_marker_artists = {}
+    radar_label_artists = {}
     for source, pose in radar_poses.items():
         color_index = radar_color_indices[source]
         color = RADAR_COLORS[color_index]
         heading_deg = 90.0 + pose["yaw_deg"]
         half_fov = pose["fov_deg"] / 2.0
-        ax_xy.add_patch(Wedge(
+        wedge = Wedge(
             (pose["x_m"], pose["y_m"]),
             coverage_range,
             heading_deg - half_fov,
@@ -726,26 +750,33 @@ def main():
             linewidth=1.2,
             alpha=0.14,
             zorder=0.8,
-        ))
-        ax_xy.scatter(
-            [pose["x_m"]], [pose["y_m"]], marker="o", s=58,
-            c=[color], edgecolors="white", linewidths=1.1, zorder=6,
         )
-        ax_xy.annotate(
+        ax_xy.add_patch(wedge)
+        radar_wedge_artists[source] = wedge
+        marker = ax_xy.scatter(
+            [pose["x_m"]], [pose["y_m"]], marker="o", s=82,
+            c=[color], edgecolors="white", linewidths=1.5, zorder=6,
+        )
+        radar_marker_artists[source] = marker
+        label = ax_xy.annotate(
             f"R{color_index + 1}",
             (pose["x_m"], pose["y_m"]),
-            xytext=(7, 6), textcoords="offset points",
-            color=color, fontsize=9, fontweight="bold", zorder=7,
+            xytext=(8, 7), textcoords="offset points",
+            color=color, fontsize=10, fontweight="bold", zorder=7,
         )
+        radar_label_artists[source] = label
 
+    hull_vertices = np.asarray([
+        (-vessel_beam / 2, -vessel_length * 0.45),
+        (vessel_beam / 2, -vessel_length * 0.45),
+        (vessel_beam / 2, vessel_length * 0.28),
+        (vessel_beam * 0.32, vessel_length * 0.42),
+        (0.0, vessel_length * 0.5),
+        (-vessel_beam * 0.32, vessel_length * 0.42),
+        (-vessel_beam / 2, vessel_length * 0.28),
+    ], dtype=float)
     hull = Polygon(
-        [
-            (-vessel_beam / 2, -vessel_length * 0.42),
-            (vessel_beam / 2, -vessel_length * 0.42),
-            (vessel_beam * 0.38, vessel_length * 0.32),
-            (0.0, vessel_length * 0.5),
-            (-vessel_beam * 0.38, vessel_length * 0.32),
-        ],
+        hull_vertices,
         closed=True,
         facecolor="#dbe5ed",
         edgecolor="#50687a",
@@ -765,23 +796,30 @@ def main():
     else:
         initial_status = f'CTLRR-540 raw | waiting for frames | source IPs: auto | CSV: {args.csv}'
     status = fig.suptitle(initial_status, color='#111111')
-    reset_button_ax = fig.add_axes([0.02, 0.025, 0.15, 0.045])
+    reset_button_ax = fig.add_axes([0.02, 0.025, 0.13, 0.045])
     reset_button = Button(reset_button_ax, 'Reset 3D view',
                           color='#e8e8e8', hovercolor='#d0d0d0')
-    replay_button_ax = fig.add_axes([0.18, 0.025, 0.18, 0.045])
+    replay_button_ax = fig.add_axes([0.16, 0.025, 0.16, 0.045])
     replay_button = Button(replay_button_ax, 'Return to live' if replaying else 'Open CSV replay...',
                            color='#e8e8e8', hovercolor='#d0d0d0')
-    fov_button_ax = fig.add_axes([0.37, 0.025, 0.17, 0.045])
+    fov_button_ax = fig.add_axes([0.33, 0.025, 0.15, 0.045])
     fov_button = Button(fov_button_ax, 'Show FOV grid',
                         color='#e8e8e8', hovercolor='#d0d0d0')
-    record_button_ax = fig.add_axes([0.57, 0.025, 0.41, 0.045])
+    layout_edit_button_ax = fig.add_axes([0.49, 0.025, 0.18, 0.045])
+    layout_edit_button = Button(layout_edit_button_ax, 'Edit radar positions',
+                                color='#e8e8e8', hovercolor='#d0d0d0')
+    record_button_ax = fig.add_axes([0.68, 0.025, 0.30, 0.045])
     record_start_label = 'Start CSV recording' if not camera_enabled else 'Start CSV + camera recording'
     record_button = Button(record_button_ax, record_start_label,
                            color='#e8e8e8', hovercolor='#d0d0d0')
+    record_button.label.set_fontsize(8)
     if replaying:
         record_button_ax.set_visible(False)
     recording_label = 'CSV replay' if replaying else 'not recording'
     status_message = ''
+    layout_message = ''
+    layout_edit_mode = False
+    dragging_radar_source = None
     fov_artists = []
     fov_visible = False
 
@@ -851,13 +889,13 @@ def main():
 
     def reset_3d_view(_):
         ax_3d.set_xlim(-display_lateral_limit, display_lateral_limit)
-        ax_3d.set_ylim(0, display_forward_limit)
+        ax_3d.set_ylim(-display_forward_limit, display_forward_limit)
         ax_3d.set_zlim(-args.height_limit, args.height_limit)
-        ax_3d.set_box_aspect((2 * display_lateral_limit, display_forward_limit, 2 * args.height_limit))
+        ax_3d.set_box_aspect((2 * display_lateral_limit, 2 * display_forward_limit, 2 * args.height_limit))
         ax_3d.view_init(elev=DEFAULT_3D_ELEVATION, azim=DEFAULT_3D_AZIMUTH)
         ax_xy.set_xlim(-display_lateral_limit, display_lateral_limit)
-        ax_xy.set_ylim(0, display_forward_limit)
-        ax_yz.set_xlim(0, display_forward_limit)
+        ax_xy.set_ylim(-display_forward_limit, display_forward_limit)
+        ax_yz.set_xlim(-display_forward_limit, display_forward_limit)
         ax_yz.set_ylim(-args.height_limit, args.height_limit)
         ax_xz.set_xlim(-display_lateral_limit, display_lateral_limit)
         ax_xz.set_ylim(-args.height_limit, args.height_limit)
@@ -1302,10 +1340,41 @@ def main():
             status.set_text(f'CTLRR-540 raw | waiting for frames | {recording_label}')
         if status_message:
             status.set_text(f'{status.get_text()} | {status_message}')
+        if layout_message:
+            status.set_text(f'{status.get_text()} | {layout_message}')
         artists = [sc_xy, sc_yz, sc_xz, sc_3d, status]
         if camera_image is not None:
             artists.append(camera_image)
         return artists
+
+    def toggle_layout_edit(_):
+        nonlocal layout_edit_mode, layout_message
+        layout_edit_mode = not layout_edit_mode
+        if layout_edit_mode:
+            layout_edit_button.label.set_text("Finish position edit")
+            ax_xy.set_title("Drag radar markers along the hull edge; release to save")
+            layout_message = "Position editing enabled"
+        else:
+            layout_edit_button.label.set_text("Edit radar positions")
+            ax_xy.set_title("Vessel-centred coverage - XY")
+            layout_message = ""
+        fig.canvas.draw_idle()
+
+    def save_radar_layout():
+        raw_radars = radar_layout.setdefault("radars", {})
+        for source, pose in radar_poses.items():
+            raw_pose = raw_radars.setdefault(source, {})
+            raw_pose.update({
+                "x_m": pose["x_m"],
+                "y_m": pose["y_m"],
+                "z_m": pose["z_m"],
+                "yaw_deg": pose["yaw_deg"],
+            })
+        temporary_path = args.layout.with_suffix(args.layout.suffix + ".tmp")
+        with temporary_path.open("w", encoding="utf-8", newline="") as layout_file:
+            json.dump(radar_layout, layout_file, indent=2)
+            layout_file.write("\n")
+        temporary_path.replace(args.layout)
 
     def on_close(_):
         stop.set()
@@ -1316,6 +1385,7 @@ def main():
     fig.canvas.mpl_connect('close_event', on_close)
     reset_button.on_clicked(reset_3d_view)
     fov_button.on_clicked(toggle_fov_grid)
+    layout_edit_button.on_clicked(toggle_layout_edit)
     record_button.on_clicked(toggle_recording)
     replay_button.on_clicked(toggle_replay)
     fig.canvas.mpl_connect('scroll_event', on_scroll)
@@ -1379,18 +1449,82 @@ def main():
     fig.canvas.mpl_connect('key_press_event', on_key_press)
 
     def on_mouse_press(event):
-        nonlocal dragging_3d
+        nonlocal dragging_3d, dragging_radar_source
+        if event.button != 1:
+            return
+        if layout_edit_mode and event.inaxes is ax_xy:
+            if event.x is None or event.y is None:
+                return
+            candidates = []
+            for source, pose in radar_poses.items():
+                marker_x, marker_y = ax_xy.transData.transform((pose["x_m"], pose["y_m"]))
+                candidates.append((
+                    math.hypot(event.x - marker_x, event.y - marker_y),
+                    source,
+                ))
+            if candidates:
+                distance, source = min(candidates)
+                if distance <= 18:
+                    dragging_radar_source = source
+                    animation.event_source.stop()
+                    return
         if event.inaxes is ax_3d:
             dragging_3d = True
             animation.event_source.stop()
 
-    def on_mouse_release(_):
-        nonlocal dragging_3d
-        if dragging_3d:
+    def on_mouse_motion(event):
+        nonlocal layout_message
+        if dragging_radar_source is None or event.inaxes is not ax_xy:
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+        source = dragging_radar_source
+        x_m, y_m = nearest_point_on_polygon_boundary(
+            (event.xdata, event.ydata), hull_vertices
+        )
+        pose = radar_poses[source]
+        pose["x_m"] = x_m
+        pose["y_m"] = y_m
+        radar_marker_artists[source].set_offsets(np.asarray([[x_m, y_m]]))
+        radar_label_artists[source].set_position((x_m, y_m))
+
+        old_wedge = radar_wedge_artists[source]
+        wedge = Wedge(
+            (x_m, y_m),
+            coverage_range,
+            90.0 + pose["yaw_deg"] - pose["fov_deg"] / 2.0,
+            90.0 + pose["yaw_deg"] + pose["fov_deg"] / 2.0,
+            facecolor=RADAR_COLORS[radar_color_indices[source]],
+            edgecolor=RADAR_COLORS[radar_color_indices[source]],
+            linewidth=1.2,
+            alpha=0.14,
+            zorder=0.8,
+        )
+        old_wedge.remove()
+        ax_xy.add_patch(wedge)
+        radar_wedge_artists[source] = wedge
+        layout_message = f"Moving R{radar_color_indices[source] + 1}; release to save"
+        fig.canvas.draw_idle()
+
+    def on_mouse_release(_event):
+        nonlocal dragging_3d, dragging_radar_source, status_message, layout_message
+        if dragging_radar_source is not None:
+            source = dragging_radar_source
+            dragging_radar_source = None
+            try:
+                save_radar_layout()
+                status_message = ""
+                layout_message = f"Saved R{radar_color_indices[source] + 1} position to {args.layout.name}"
+            except OSError as exc:
+                layout_message = f"Could not save radar layout: {exc}"
+            animation.event_source.start()
+        elif dragging_3d:
             dragging_3d = False
             animation.event_source.start()
 
+    layout_edit_button.on_clicked(toggle_layout_edit)
     fig.canvas.mpl_connect('button_press_event', on_mouse_press)
+    fig.canvas.mpl_connect('motion_notify_event', on_mouse_motion)
     fig.canvas.mpl_connect('button_release_event', on_mouse_release)
     if replaying:
         replay_worker = threading.Thread(

@@ -29,7 +29,7 @@ The top XY plot transforms points from each configured sensor pose into one vess
 
 Edit radar_layout.json with each radar's measured x_m, y_m, z_m, and yaw_deg. Yaw is in degrees; positive yaw rotates the radar's local forward (+Y) direction toward negative X. Set the vessel length and beam to the actual platform. The saved CSV remains in each radar's local coordinates; the viewer applies the layout on both live display and replay. A source without a configured pose is shown untransformed and reported in the status line. Set poses_calibrated to true only after entering measured poses.
 
-Two 120-degree sectors do not guarantee 360-degree coverage. The plot shows sector overlap and uncovered angles for the configured poses. The 3D and side views also use the vessel-frame transforms.
+Two 120-degree sectors do not guarantee 360-degree coverage. The plot shows sector overlap and uncovered angles for the configured poses. The 3D and side views also use the vessel-frame transforms. Click Edit radar positions, then drag a radar marker onto the hull edge; the marker snaps to the outline and the position is saved to radar_layout.json when released. The radar heading is unchanged by dragging.
 
 ## Offline DBSCAN before live integration
 
