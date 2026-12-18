@@ -1389,7 +1389,7 @@ def main():
     record_button.on_clicked(toggle_recording)
     replay_button.on_clicked(toggle_replay)
     fig.canvas.mpl_connect('scroll_event', on_scroll)
-    animation = FuncAnimation(fig, update, interval=100, blit=False, cache_frame_data=False)
+    animation = FuncAnimation(fig, update, interval=50, blit=False, cache_frame_data=False)
     dragging_3d = False
 
     def request_replay_frame(frame_index):
