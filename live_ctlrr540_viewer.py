@@ -38,8 +38,8 @@ DEFAULT_3D_ELEVATION = 90
 DEFAULT_3D_AZIMUTH = -90
 HORIZONTAL_FOV_DEGREES = 60
 VERTICAL_FOV_DEGREES = 15
-MAX_2D_DISPLAY_POINTS = 5000
-MAX_3D_DISPLAY_POINTS = 1500
+MAX_2D_DISPLAY_POINTS = 2500
+MAX_3D_DISPLAY_POINTS = 800
 RADAR_COLORS = ('#1769aa', '#e4572e', '#28a879', '#8a63d2', '#d49b00',
                 '#00a6a6', '#bb3e8c', '#637381', '#72a841', '#cc6f00')
 CSV_COLUMNS = [
@@ -675,9 +675,9 @@ def main():
         for index, source in enumerate(radar_poses)
     }
 
-    fig = plt.figure(figsize=(20, 12))
+    fig = plt.figure(figsize=(22, 13))
     fig.patch.set_facecolor('white')
-    grid = fig.add_gridspec(2, 3, width_ratios=(1.45, 1.45, 0.65), height_ratios=(1.65, 1.0))
+    grid = fig.add_gridspec(2, 3, width_ratios=(1.55, 1.55, 0.55), height_ratios=(1.7, 1.0))
     ax_3d = fig.add_subplot(grid[0, :2], projection='3d')
     ax_camera = fig.add_subplot(grid[0, 2])
     ax_xy = fig.add_subplot(grid[1, 0])
@@ -689,7 +689,7 @@ def main():
     sc_xy.set_zorder(4)
     sc_yz = ax_yz.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
     sc_xz = ax_xz.scatter([], [], s=12, c=[], cmap=radar_cmap, vmin=-0.5, vmax=9.5)
-    sc_3d = ax_3d.scatter([], [], [], s=12, c=np.empty(0), cmap=radar_cmap, vmin=-0.5, vmax=9.5)
+    sc_3d = ax_3d.scatter([], [], [], s=10, c=np.empty(0), cmap=radar_cmap, vmin=-0.5, vmax=9.5)
     camera_image = None
     camera_placeholder = ax_camera.text(
         0.5, 0.5, 'Camera disabled during replay' if args.replay else ('Camera disabled' if args.no_camera else 'Opening USB camera...'),
@@ -1389,7 +1389,7 @@ def main():
     record_button.on_clicked(toggle_recording)
     replay_button.on_clicked(toggle_replay)
     fig.canvas.mpl_connect('scroll_event', on_scroll)
-    animation = FuncAnimation(fig, update, interval=50, blit=False, cache_frame_data=False)
+    animation = FuncAnimation(fig, update, interval=100, blit=False, cache_frame_data=False)
     dragging_3d = False
 
     def request_replay_frame(frame_index):
